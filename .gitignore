@@ -1,0 +1,16 @@
+/target/
+/build/
+/dist/
+
+__pycache__/
+*.pyc
+
+# secrets / machine-local
+prod.keys
+prod.keys.raw
+keys_raw.txt
+*.keys
+hekate_*.ini
+nas_backup.sh
+nas_tar.sh
+*.log
