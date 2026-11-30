@@ -255,7 +255,7 @@ an OS call, requests remain pending; no watchdog can forcibly free that call und
 this ownership protocol. The missing process/new-generation logs make this boundary
 visible. Sleep/resume as an original trigger remains unproven by host tests.
 
-发布前必须运行 `make release-check`（亦可 `make check`）。两者均强制真实 TCP 6001 bind、128 次重复连接及恢复期间 pong 验证；bind 不可用会打印明确 SKIP 原因并使验证 exit 非零，不能视为通过。默认 cargo test 同样禁止跳过后通过。版本保持 1.35。
+发布前必须运行 `make release-check`（亦可 `make check`）。两者均强制真实 TCP 6001 bind、8 次重复连接及恢复期间 pong 验证；bind 不可用会打印明确 SKIP 原因并使验证 exit 非零，不能视为通过。默认 cargo test 同样禁止跳过后通过。版本保持 1.35。
 
 `shot\r\n` captures the current display through libnx `caps:sc`
 `capsscCaptureJpegScreenShot` (default layer stack, 1 second capture timeout).

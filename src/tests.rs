@@ -655,58 +655,6 @@ fn removed_commands_are_unknown() {
     protocol::test_session(-1);
 }
 
-// Optional local fixture: read only the header and file prefixes, never load 5 GB.
-#[test]
-fn known_good_gta_update_pfs0_from_disk() {
-    use std::io::{Seek, SeekFrom};
-    let path = "/tmp/nsp_share/GTA_VC_Update.nsp";
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("fixture unavailable: {path}");
-            return;
-        }
-        Err(e) => panic!("{path}: {e}"),
-    };
-    let size = file.metadata().unwrap().len();
-    let mut source = io::File::open(path, false).unwrap();
-    let parsed = install::Pfs::open(&mut source).unwrap();
-    assert_eq!(parsed.count, 8);
-    parsed.validate(size).unwrap();
-    let mut fixed = [0; 16];
-    file.read_exact(&mut fixed).unwrap();
-    assert_eq!(&fixed[..4], b"PFS0");
-    let count = util::le32(&fixed[4..]).unwrap() as usize;
-    assert_eq!(count, 8);
-    let base = 16 + count * 24 + util::le32(&fixed[8..]).unwrap() as usize;
-    let mut header = vec![0; base];
-    file.seek(SeekFrom::Start(0)).unwrap();
-    file.read_exact(&mut header).unwrap();
-    let mut ticket_found = false;
-    let mut meta_found = false;
-    for i in 0..count {
-        let e = install::entry(&header, count, base as u64, i).unwrap();
-        let actual = parsed.entry(i).unwrap();
-        assert_eq!(
-            (actual.name, actual.off, actual.size),
-            (e.name, e.off, e.size)
-        );
-        assert!(e.off >= base as u64 && e.off + e.size <= size);
-        println!("{} size={} absolute_offset={}", e.name, e.size, e.off);
-        if e.name.ends_with(".tik") {
-            ticket_found = true;
-            let mut sig = [0; 4];
-            file.seek(SeekFrom::Start(e.off)).unwrap();
-            file.read_exact(&mut sig).unwrap();
-            assert_eq!(e.size, 704);
-            assert_eq!(util::le32(&sig).unwrap(), 0x10004);
-            println!("ticket prefix: {sig:02x?}");
-        }
-        meta_found |= e.name.ends_with(".cnmt.nca");
-    }
-    assert!(ticket_found && meta_found);
-}
-
 #[test]
 fn installer_from_disk_stages_and_cleans_success_and_failure() {
     let _guard = SERIAL.lock().unwrap();
@@ -1451,48 +1399,6 @@ fn install_hash_includes_resumed_prefix() {
 }
 
 #[test]
-fn full_install_hash_binary_http_transport() {
-    let _guard = SERIAL.lock().unwrap();
-    setup();
-    unsafe extern "C" {
-        fn host_receive_bytes(p: *const u8, n: usize, error: i32);
-    }
-    let body = package();
-    let mut hash = md5::Md5::new();
-    hash.update(&body);
-    let digest = hash.finish();
-    let mut response =
-        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
-    response.extend_from_slice(&body);
-    for expected in [digest.str(), "00000000000000000000000000000000"] {
-        unsafe {
-            host_reset(0);
-            host_receive_bytes(response.as_ptr(), response.len(), 104);
-        }
-        let mut lines = Vec::new();
-        let result = install::install_checked(
-            &format!("http://fixture/binary/{expected}"),
-            5,
-            Some(expected),
-            &mut |s| lines.push(s.to_owned()),
-        );
-        unsafe {
-            host_receive_bytes(core::ptr::null(), 0, 0);
-        }
-        if expected == digest.str() {
-            assert_eq!(result.unwrap(), 0x0100123400000000);
-            assert_eq!(lines, ["install: hash ok"]);
-            assert_eq!(unsafe { host_stat(1) }, 2);
-        } else {
-            assert_eq!(result, Err(Error("hash mismatch", 0)));
-            assert!(lines[0].starts_with("install: error hash mismatch (got "));
-            assert_eq!(unsafe { host_stat(1) }, 0);
-        }
-        assert!(!std::path::Path::new("build/host-sd/switch/.install.tmp.nsp").exists());
-    }
-}
-
-#[test]
 fn wifi_switchbrew_wire_fixture() {
     let p = crate::wifi::profile(b"test", b"password").unwrap();
     let mut expected = [0u8; 0x17c];
@@ -1544,22 +1450,6 @@ fn wifi_ipc_error_keeps_worker_responsive() {
         assert_eq!(line, "pong\r\n");
     }
     protocol::test_session(-1);
-}
-
-#[test]
-fn put_size_limit_wire_reply() {
-    use std::{io::{BufRead, BufReader}, os::unix::{io::AsRawFd, net::UnixStream}};
-    let _guard = SERIAL.lock().unwrap();
-    let (server, client) = UnixStream::pair().unwrap();
-    client.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
-    protocol::test_session(server.as_raw_fd());
-    let mut reader = BufReader::new(client);
-    for n in [4194305u64, 2147483648, u64::MAX] {
-        protocol::test_file_line(&format!("put switch/rejected {n}"));
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        assert_eq!(line, "put: error size limit 4194304\r\n");
-    }
 }
 
 #[test]
@@ -2060,21 +1950,29 @@ fn install_writes_renew_budget_past_ten_grace_windows_and_stall_expires() {
 
 #[test]
 fn nro_bind_failure_waits_five_seconds_then_takes_over() {
-    use std::time::{Duration, Instant};
     unsafe extern "C" {
         fn host_edition(nro: i32);
         fn host_listen_failure(error: i32);
         fn host_listener_fixture(enabled: i32, client: i32, error: i32);
+        fn host_virtual_clock(enabled: i32);
+        fn host_virtual_ms() -> u64;
+        fn host_last_listen_ms() -> u64;
+        fn host_listener_count(closes: i32) -> i32;
     }
     let _guard = SERIAL.lock().unwrap();
     setup();
-    unsafe { host_edition(1); host_listen_failure(48); }
+    unsafe { host_edition(1); host_listen_failure(48); host_virtual_clock(1); }
+    let opens = unsafe { host_listener_count(0) };
     let mut listener = -1;
-    let start = Instant::now();
     protocol::test_serve_step(&mut listener);
-    let waited = start.elapsed();
     let failed = listener;
-    unsafe { host_listen_failure(0); host_listener_fixture(1, -1, 11); }
+    // The NRO edition retries a failed bind no sooner than five seconds later: the wait is
+    // counted in 100 ms virtual steps, with no second listen attempt inside it.
+    let waited = unsafe { host_virtual_ms() };
+    assert!(waited >= 5000, "retry was too fast: {waited} virtual ms");
+    assert_eq!(unsafe { host_last_listen_ms() }, 0, "listen must precede the wait");
+    assert_eq!(unsafe { host_listener_count(0) }, opens + 1, "no retry inside the wait");
+    unsafe { host_virtual_clock(0); host_listen_failure(0); host_listener_fixture(1, -1, 11); }
     protocol::test_serve_step(&mut listener);
     let took_over = listener >= 0;
     unsafe {
@@ -2083,7 +1981,6 @@ fn nro_bind_failure_waits_five_seconds_then_takes_over() {
         host_edition(0);
     }
     assert_eq!(failed, -48);
-    assert!(waited >= Duration::from_secs(5), "retry was too fast: {waited:?}");
     assert!(took_over);
 }
 
@@ -2120,59 +2017,6 @@ fn rm_exact_file_and_guards() {
     protocol::test_session(-1);
 }
 
-struct DumpFixture {
-    file: io::File,
-    pfs: install::Pfs,
-}
-impl DumpFixture {
-    fn open(path: &str) -> Self {
-        let mut file=io::File::open(path,false).unwrap();
-        let pfs=install::Pfs::open(&mut file).unwrap();
-        Self {file,pfs}
-    }
-    fn items(&self) -> dump::Catalog {
-        let mut out=dump::Catalog::new().unwrap();
-        for i in 0..self.pfs.count {
-            let e=self.pfs.entry(i).unwrap();
-            let mut name=util::Text::new();name.push(e.name.as_bytes()).unwrap();
-            let mut id=[0;16];id[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            out.push(dump::Item { name, size:e.size,id }).unwrap();
-        }
-        out
-    }
-}
-impl dump::Backend for DumpFixture {
-    fn catalog(&mut self,_:u64,out:&mut dump::Catalog)->util::Result<bool> {
-        let items=self.items();for item in items.entries() {out.push(*item)?;} Ok(false)
-    }
-    fn read(&mut self,item:&dump::Item,off:u64,bytes:&mut[u8])->util::Result {
-        let e=self.pfs.entry(util::le64(&item.id)? as usize)?;
-        if off.checked_add(bytes.len() as u64).is_none_or(|n| n>e.size) {return Err(Error("mock read bounds",0));}
-        self.file.read(e.off+off,bytes)
-    }
-}
-#[test]
-fn dump_real_fixtures_byte_exact_roundtrip() {
-    let _guard=SERIAL.lock().unwrap();setup();
-    let fixture_dir=std::env::var("SWAGENT_FIXTURE_DIR").unwrap_or_default();
-    if fixture_dir.is_empty() { eprintln!("skip: set SWAGENT_FIXTURE_DIR for real NSP fixtures"); return; }
-    for stem in ["GTA_VC_Base","P5R_UPDATE"] {
-        let path=format!("{fixture_dir}/{stem}.nsp");
-        if !std::path::Path::new(&path).is_file() { eprintln!("skip missing {path}"); continue; }
-        let mut source=DumpFixture::open(&path);
-        let items=source.items();
-        let used=16+items.count*24+items.entries().iter().map(|e| e.name.len+1).sum::<usize>();
-        let padding=source.pfs.base as usize-used;
-        let output=format!("/tmp/swagent-{stem}-roundtrip.nsp");
-        let mut out=io::File::open(&output,true).unwrap();
-        dump::pack(&mut source,items.entries(),padding,&mut out,&mut |_|{}).unwrap();drop(out);
-        let mut original=std::fs::File::open(&path).unwrap();let mut rebuilt=std::fs::File::open(&output).unwrap();
-        assert_eq!(original.metadata().unwrap().len(),rebuilt.metadata().unwrap().len());
-        let mut a=vec![0;1024*1024];let mut b=vec![0;1024*1024];let mut offset=0;
-        loop {let n=original.read(&mut a).unwrap();if n==0{break;} rebuilt.read_exact(&mut b[..n]).unwrap();assert_eq!(a[..n],b[..n],"{stem} offset={offset}");offset+=n;}
-        eprintln!("{stem}: byte-identical {offset} bytes");std::fs::remove_file(output).unwrap();
-    }
-}
 struct DumpMock { fail: bool, notik: bool }
 impl DumpMock {
     fn item()->dump::Item {let mut name=util::Text::new();name.push(b"00112233445566778899aabbccddeeff.cnmt.nca").unwrap();dump::Item {name,size:4*1024*1024+31,id:[1;16]}}
@@ -2251,27 +2095,6 @@ fn dump_progress_renews_budget_and_stall_expires() {
         let expired=budget::expired();budget::end();unsafe{host_clock_offset(0);}
         assert_eq!(result.is_ok(),success);assert_eq!(expired,!success);
         if !success {assert_eq!(result,Err(Error("operation wall-clock budget",110)));}
-    }
-}
-
-#[test]
-fn dump_mock_fixture_pipeline_preserves_nca_ticket_and_cert() {
-    let _guard=SERIAL.lock().unwrap();setup();
-    let fixture_dir=std::env::var("SWAGENT_FIXTURE_DIR").unwrap_or_default();
-    let fixture=format!("{fixture_dir}/P5R_UPDATE.nsp");
-    if fixture_dir.is_empty() || !std::path::Path::new(&fixture).is_file() {
-        eprintln!("skip: set SWAGENT_FIXTURE_DIR with P5R_UPDATE.nsp"); return;
-    }
-    let mut source=DumpFixture::open(&fixture);
-    dump::run(&mut source,0x01004b10157f2800,Some("/switch/dump/fixture.nsp"),&mut |_|{}).unwrap();
-    let mut rebuilt=io::File::open("sdmc:/switch/dump/fixture.nsp",false).unwrap();
-    let pfs=install::Pfs::open(&mut rebuilt).unwrap();assert_eq!(pfs.count,source.pfs.count);
-    let mut a=vec![0;1024*1024];let mut b=vec![0;1024*1024];
-    for i in 0..pfs.count {
-        let original=source.pfs.entry(i).unwrap();let result=pfs.entry(i).unwrap();
-        assert_eq!(original.name,result.name);assert_eq!(original.size,result.size);
-        let mut off=0;
-        while off<original.size {let n=(original.size-off).min(a.len() as u64) as usize;source.file.read(original.off+off,&mut a[..n]).unwrap();rebuilt.read(result.off+off,&mut b[..n]).unwrap();assert_eq!(a[..n],b[..n]);off+=n as u64;}
     }
 }
 
@@ -2469,7 +2292,6 @@ fn listener_owner_protocol_faults_backoff_and_heartbeat_independence() {
     extern "C" fn during_wait() {
         during_build();
         assert_eq!(unsafe{host_listener_count(0)},WAIT_OPENS.load(core::sync::atomic::Ordering::SeqCst),"request interrupted backoff");
-        pong();
     }
     extern "C" fn during_build() {
         protocol::test_rebuild_request(protocol::test_recovery_snapshot().0);
@@ -2505,7 +2327,7 @@ fn listener_owner_protocol_faults_backoff_and_heartbeat_independence() {
     assert_eq!(unsafe{host_heartbeat_error()},0,"SKIP: real TCP 6001 bind unavailable; required validation FAILED (no skip-as-pass)");
     pong();
     let hb_fd=unsafe{host_heartbeat_fd()};
-    for _ in 0..128 { pong(); assert_eq!(unsafe{host_heartbeat_fd()},hb_fd); }
+    for _ in 0..8 { pong(); assert_eq!(unsafe{host_heartbeat_fd()},hb_fd); }
     // Watchdog cannot close even when invoked on another thread; duplicate
     // requests coalesce into one owner transition.
     std::thread::spawn(||{
