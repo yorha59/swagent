@@ -28,31 +28,29 @@ uint64_t host_audit_field(int i,int field){return field==0?(uint64_t)atomic_load
 static pthread_mutex_t listener_lock = PTHREAD_MUTEX_INITIALIZER;
 static int active_sockets[32];
 static _Thread_local int listener_fd=-1;
-static void mutexLock(pthread_mutex_t *m){pthread_mutex_lock(m);}
-static void mutexUnlock(pthread_mutex_t *m){pthread_mutex_unlock(m);}
 int sa_stopping(void);
 static int track_socket(int fd) {
     if (fd < 0) return fd;
-    mutexLock(&listener_lock);
+    pthread_mutex_lock(&listener_lock);
     if (!sa_stopping()) for (unsigned i=0;i<32;i++) if (!active_sockets[i]) {
         active_sockets[i]=fd+1;
-        mutexUnlock(&listener_lock);
+        pthread_mutex_unlock(&listener_lock);
         return fd;
     }
     close(fd);
-    mutexUnlock(&listener_lock);
+    pthread_mutex_unlock(&listener_lock);
     errno=ECANCELED;
     return -1;
 }
 int sa_close(int fd) {
-    mutexLock(&listener_lock);
+    pthread_mutex_lock(&listener_lock);
     int result=0;
     for (unsigned i=0;i<32;i++) if (active_sockets[i]==fd+1) {
         active_sockets[i]=0;
         result=close(fd);
         break;
     }
-    mutexUnlock(&listener_lock);
+    pthread_mutex_unlock(&listener_lock);
     return result;
 }
 int sa_heartbeat_close(int fd) { return close(fd); }
@@ -260,14 +258,14 @@ uint64_t sa_thread_id(void) { return (uint64_t)(uintptr_t)pthread_self(); }
 
 int sa_nonblocking(int fd) { int flags=fcntl(fd,F_GETFL); return flags>=0 && (flags&O_NONBLOCK); }
 
-const char *sa_version(void) { return "swagent-1.35-rs"; }
+const char *sa_version(void) { return "swagent-1.36-rs"; }
 static _Thread_local int host_nro, host_quit;
 void host_edition(int nro) { host_nro=nro; host_quit=0; }
 int host_did_quit(void) { return host_quit; }
 int sa_is_nro(void) { return host_nro; }
 void sa_quit(void) { host_quit=1; }
 
-void sa_persist(const uint8_t *p,size_t n){(void)p;(void)n;}
+void sa_persist(const char *p,size_t n){(void)p;(void)n;}
 size_t sa_log_tail(uint8_t *p,size_t n){const char *s="previous boot evidence\n";size_t len=strlen(s);if(n<len)return 0;memcpy(p,s,len);return len;}
 uint32_t sa_installed(int32_t offset,uint64_t *title,uint8_t *name,size_t capacity,int32_t *count){(void)capacity;*count=offset==0;if(*count){*title=0x430000000000000bULL;memcpy(name,"stale swagent",14);}return 0;}
 uint32_t sa_installed_delete(uint64_t title){(void)title;return 0;}
@@ -343,11 +341,13 @@ int sa_heartbeat_health(int fd){
 }
 
 static atomic_int reboot_calls, reboot_logged, reboot_log_rc;
+static int mem_reboot_saw_handle;
+static int mem_handle_open; /* defined with the mem mock at the end of this file */
 void host_reboot_reset(void){atomic_store(&reboot_calls,0);atomic_store(&reboot_logged,0);atomic_store(&reboot_log_rc,0);}
 void host_reboot_log_failure(int rc){atomic_store(&reboot_log_rc,rc);}
 int host_reboot_stat(int n){return atomic_load(n ? &reboot_logged : &reboot_calls);}
 uint32_t sa_reboot_log(void){atomic_store(&reboot_logged,1);return atomic_load(&reboot_log_rc);}
-uint32_t sa_reboot(void){atomic_fetch_add(&reboot_calls,1);return 91;}
+uint32_t sa_reboot(void){mem_reboot_saw_handle=mem_handle_open;atomic_fetch_add(&reboot_calls,1);return 91;}
 
 static _Thread_local uint32_t shot_rc, shot_stage;
 static _Thread_local uint64_t shot_size;
@@ -362,4 +362,419 @@ uint32_t sa_capture_jpeg(void *buf, size_t capacity, uint64_t *size, uint32_t *s
         p[0]=0xff;p[1]=0xd8;p[shot_size-2]=0xff;p[shot_size-1]=0xd9;
     }
     return shot_rc;
+}
+
+/* ===== Real drain/continue state machine: kernel ABI doubles =====
+ * native/shim.c is included below with SA_MEM_HOST so the production
+ * debug-event core (drain, svcContinueDebugEvent(0x5), busy retry, exit
+ * classification, event-pump thread) compiles verbatim into this test
+ * binary. The doubles simulate the Horizon kernel: a fake KDebug handle
+ * with an event queue, a stopped flag only svcContinueDebugEvent(0x5)
+ * clears, ResultBusy when events remain queued, and pthread doubles for
+ * the pump thread and its wait/cancel handshake. */
+typedef uint8_t  u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t  s32;
+typedef uint32_t Handle;
+typedef uint32_t Result;
+#define INVALID_HANDLE 0u
+#define R_SUCCEEDED(res) ((res)==0)
+#define R_FAILED(res) ((res)!=0)
+#define MAKERESULT(module,description) ((uint32_t)((((module)&0x1FF)) | (((description)&0x1FFF)<<9)))
+enum { Module_Kernel=1, Module_Libnx=345 };
+enum {
+    KernelError_OutOfDebugEvents=70,
+    KernelError_InvalidAddress=102,
+    KernelError_InvalidHandle=114,
+    KernelError_Cancelled=118,
+    KernelError_AlreadyExists=122,
+};
+enum { LibnxError_NotFound=9 };
+#define KERNELRESULT(description) MAKERESULT(Module_Kernel, KernelError_##description)
+#define InfoType_AliasRegionAddress   2u
+#define InfoType_AliasRegionSize      3u
+#define InfoType_HeapRegionAddress    4u
+#define InfoType_HeapRegionSize       5u
+#define InfoType_AslrRegionAddress   12u
+#define InfoType_AslrRegionSize      13u
+typedef struct {
+    uint32_t type;
+    uint32_t flags;
+    uint64_t thread_id;
+    union {
+        struct { uint64_t program_id, process_id; char name[12]; uint32_t flags; void *user_exception_context_address; } create_process;
+        struct { uint32_t reason; } exit_process;
+        struct { uint32_t reason; } exit_thread;
+        struct { uint32_t type; void *address; union { uint64_t raw[4]; } specific; } exception;
+    } info;
+} DebugEventInfo;
+typedef struct { uint64_t addr, size; uint32_t type, attr, perm, ipc_refcount, device_refcount, padding; } MemoryInfo;
+typedef struct { uint8_t build_id[0x20]; uint64_t base_address, size; } LoaderModuleInfo;
+/* libnx Mutex is zero-initialized on device; pthread mutexes are not, so the
+ * host double lazily initializes zeroed storage under a bootstrap lock. */
+typedef struct { uint32_t magic; pthread_mutex_t m; } Mutex;
+static pthread_mutex_t host_mutex_boot = PTHREAD_MUTEX_INITIALIZER;
+static void host_mutex_init(Mutex *m) {
+    if (m->magic) return;
+    pthread_mutex_lock(&host_mutex_boot);
+    if (!m->magic) { pthread_mutex_init(&m->m,NULL); m->magic=0x4D555458u; }
+    pthread_mutex_unlock(&host_mutex_boot);
+}
+static void mutexLock(Mutex *m) { host_mutex_init(m); pthread_mutex_lock(&m->m); }
+static void mutexUnlock(Mutex *m) { pthread_mutex_unlock(&m->m); }
+/* mem_try_busy simulates watchdog lock contention for mutexTryLock. */
+static int mem_try_busy;
+static int mutexTryLock(Mutex *m) { host_mutex_init(m); return !mem_try_busy && pthread_mutex_trylock(&m->m)==0; }
+typedef struct Thread {
+    uint32_t handle;
+    pthread_t tid;
+    int running;
+    void (*entry)(void *);
+    void *arg;
+} Thread;
+static Thread *host_thread_registry;
+#define HOST_DBG_HANDLE 0x10u
+#define HOST_THREAD_HANDLE 0x20u
+
+/* Fixture state: one mutex guards every double and counter; fx_wake is the
+ * fake kernel "debug handle signaled" broadcast (queue non-empty or dead). */
+static pthread_mutex_t fx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t fx_wake = PTHREAD_COND_INITIALIZER;
+static int fx_cancel, fx_stopped, mem_fx_terminated;
+static uint32_t threadWaitForExit(Thread *t);
+typedef struct { uint32_t type, flags, exc; } HostDbgEvent;
+static HostDbgEvent mem_evq[2048];
+static int mem_evq_head, mem_evq_count;
+typedef struct { uint64_t addr, size; uint32_t type, attr, perm, pad; } HostRegion;
+static uint64_t mem_pid, mem_title;
+static uint64_t mem_main_base, mem_main_size, mem_heap_base, mem_heap_size;
+static uint64_t mem_alias_base, mem_alias_size, mem_aslr_base, mem_aslr_size;
+static uint32_t mem_app_rc, mem_app_stage, mem_attach_rc, mem_attach_stage;
+static uint32_t mem_read_fault_rc, mem_read_fault_after, mem_read_ok;
+static uint32_t mem_query_fault_rc, mem_query_fault_after, mem_query_ok;
+static uint32_t mem_threads, mem_attach_exit, mem_busy_race;
+static HostRegion mem_regions[512];
+static int mem_region_count, mem_exit_pending;
+static uint32_t mem_attach_calls, mem_detach_calls, mem_read_calls;
+static uint32_t mem_continue_calls, mem_last_flags, mem_events_drained;
+static uint32_t mem_thread_starts, mem_pump_exits;
+/* mem_handle_open and mem_reboot_saw_handle are declared next to sa_reboot. */
+static void host_evq_push(uint32_t type, uint32_t flags, uint32_t exc) {
+    if (mem_evq_count>=2048) return;
+    mem_evq[(mem_evq_head+mem_evq_count)%2048].type=type;
+    mem_evq[(mem_evq_head+mem_evq_count)%2048].flags=flags;
+    mem_evq[(mem_evq_head+mem_evq_count)%2048].exc=exc;
+    mem_evq_count++;
+    if (type!=2) fx_stopped=1; /* a stopped event suspends the target */
+    pthread_cond_broadcast(&fx_wake);
+}
+
+/* pm:dmnt / ldr:dmnt command-scoped service doubles. */
+static uint32_t pmdmntInitialize(void) { return mem_app_rc && mem_app_stage==1 ? mem_app_rc : 0; }
+static void pmdmntExit(void) {}
+static uint32_t pmdmntGetApplicationProcessId(uint64_t *pid) {
+    if (mem_app_rc && mem_app_stage==2) return mem_app_rc;
+    *pid=mem_pid;
+    return 0;
+}
+static uint32_t pmdmntGetProgramId(uint64_t *program_id, uint64_t pid) { (void)pid; *program_id=mem_title; return 0; }
+static uint32_t ldrDmntInitialize(void) { return mem_attach_rc && mem_attach_stage==3 ? mem_attach_rc : 0; }
+static void ldrDmntExit(void) {}
+static uint32_t ldrDmntGetProcessModuleInfo(uint64_t pid, LoaderModuleInfo *out, size_t max_out, int32_t *num) {
+    (void)pid;
+    if (max_out<1) return KERNELRESULT(InvalidHandle);
+    if (mem_attach_rc && mem_attach_stage==4) return mem_attach_rc;
+    memset(out,0,max_out*sizeof(*out));
+    *num=0;
+    if (max_out>=2) {
+        out[0].base_address=0x700000; out[0].size=0x100000; /* rtld */
+        out[1].base_address=mem_main_base; out[1].size=mem_main_size; /* main */
+        *num=2;
+    }
+    return 0;
+}
+
+/* Kernel debug SVC doubles. */
+static uint32_t svcDebugActiveProcess(uint32_t *out, uint64_t pid) {
+    (void)pid;
+    if (mem_attach_rc && mem_attach_stage==1) return mem_attach_rc;
+    pthread_mutex_lock(&fx);
+    *out=HOST_DBG_HANDLE;
+    mem_handle_open=1;
+    mem_attach_calls++;
+    fx_stopped=1; /* KDebugBase::Attach suspends every target thread */
+    mem_evq_head=mem_evq_count=0;
+    /* Attach burst: CreateProcess + CreateThread x N + Exception(DebuggerAttached). */
+    host_evq_push(0,1,0);
+    for (uint32_t i=0;i<mem_threads;i++) host_evq_push(1,1,0);
+    host_evq_push(4,1,4);
+    if (mem_attach_exit) host_evq_push(2,0,0);
+    pthread_mutex_unlock(&fx);
+    return 0;
+}
+static uint32_t svcGetDebugEvent(DebugEventInfo *out, uint32_t debug) {
+    (void)debug;
+    pthread_mutex_lock(&fx);
+    if (mem_attach_rc && mem_attach_stage==2) { pthread_mutex_unlock(&fx); return mem_attach_rc; }
+    if (mem_fx_terminated) { pthread_mutex_unlock(&fx); return 0x41001u; }
+    if (!mem_handle_open) { pthread_mutex_unlock(&fx); return KERNELRESULT(InvalidHandle); }
+    if (!mem_evq_count) { pthread_mutex_unlock(&fx); return KERNELRESULT(OutOfDebugEvents); }
+    HostDbgEvent e=mem_evq[mem_evq_head];
+    mem_evq_head=(mem_evq_head+1)%2048;
+    mem_evq_count--;
+    mem_events_drained++;
+    memset(out,0,sizeof(*out));
+    out->type=e.type;
+    out->flags=e.flags;
+    out->thread_id=0x1000+mem_events_drained;
+    if (e.type==4) out->info.exception.type=e.exc;
+    pthread_mutex_unlock(&fx);
+    return 0;
+}
+static uint32_t svcContinueDebugEvent(uint32_t debug, uint32_t flags, uint64_t *tid_list, uint32_t num_tids) {
+    (void)debug; (void)tid_list; (void)num_tids;
+    pthread_mutex_lock(&fx);
+    mem_last_flags=flags;
+    if (!mem_handle_open) { pthread_mutex_unlock(&fx); return KERNELRESULT(InvalidHandle); }
+    if (mem_fx_terminated) { pthread_mutex_unlock(&fx); return 0x41001u; }
+    if (mem_busy_race) {
+        /* A new event raced in after the final OutOfDebugEvents. */
+        mem_busy_race--;
+        host_evq_push(1,1,0);
+        pthread_mutex_unlock(&fx);
+        return 0xF401u;
+    }
+    if (mem_evq_count) { pthread_mutex_unlock(&fx); return 0xF401u; }
+    if (flags!=0x5u) { pthread_mutex_unlock(&fx); return 0xF001u; }
+    fx_stopped=0;
+    mem_continue_calls++;
+    pthread_mutex_unlock(&fx);
+    return 0;
+}
+static uint32_t svcCloseHandle(uint32_t handle) {
+    if (handle!=HOST_DBG_HANDLE) return 0;
+    pthread_mutex_lock(&fx);
+    if (mem_handle_open) { mem_handle_open=0; mem_detach_calls++; }
+    pthread_mutex_unlock(&fx);
+    return 0;
+}
+static uint32_t svcWaitSynchronization(int32_t *index, const uint32_t *handles, int32_t count, uint64_t timeout) {
+    (void)timeout;
+    /* Waiting on the pump's thread handle joins it, as on device. */
+    if (count==1 && handles[0]==HOST_THREAD_HANDLE && host_thread_registry)
+        return threadWaitForExit(host_thread_registry);
+    if (count!=1 || handles[0]!=HOST_DBG_HANDLE) return KERNELRESULT(InvalidHandle);
+    pthread_mutex_lock(&fx);
+    for (;;) {
+        if (fx_cancel) { fx_cancel=0; pthread_mutex_unlock(&fx); return KERNELRESULT(Cancelled); }
+        if (mem_evq_count || mem_fx_terminated) { *index=0; pthread_mutex_unlock(&fx); return 0; }
+        pthread_cond_wait(&fx_wake,&fx);
+    }
+}
+static uint32_t svcCancelSynchronization(uint32_t thread) {
+    if (thread!=HOST_THREAD_HANDLE) return KERNELRESULT(InvalidHandle);
+    pthread_mutex_lock(&fx);
+    fx_cancel=1;
+    pthread_cond_broadcast(&fx_wake);
+    pthread_mutex_unlock(&fx);
+    return 0;
+}
+static uint32_t svcGetInfo(uint64_t *out, uint32_t info_type, uint32_t handle, uint64_t sub) {
+    (void)handle; (void)sub;
+    if (info_type==InfoType_HeapRegionAddress && mem_attach_rc && mem_attach_stage==5) return mem_attach_rc;
+    pthread_mutex_lock(&fx);
+    uint32_t rc=0;
+    switch (info_type) {
+        case InfoType_AliasRegionAddress: *out=mem_alias_base; break;
+        case InfoType_AliasRegionSize: *out=mem_alias_size; break;
+        case InfoType_HeapRegionAddress: *out=mem_heap_base; break;
+        case InfoType_HeapRegionSize: *out=mem_heap_size; break;
+        case InfoType_AslrRegionAddress: *out=mem_aslr_base; break;
+        case InfoType_AslrRegionSize: *out=mem_aslr_size; break;
+        default: rc=999;
+    }
+    pthread_mutex_unlock(&fx);
+    return rc;
+}
+static uint32_t svcQueryDebugProcessMemory(MemoryInfo *out, uint32_t *pageinfo, uint32_t debug, uint64_t addr) {
+    (void)debug;
+    *pageinfo=0;
+    memset(out,0,sizeof(*out));
+    pthread_mutex_lock(&fx);
+    uint32_t rc;
+    if (!mem_handle_open) rc=KERNELRESULT(InvalidHandle);
+    else if (mem_query_fault_rc && mem_query_ok>=mem_query_fault_after) {
+        rc=mem_query_fault_rc;
+        if (rc==0x41001u) mem_fx_terminated=1;
+    } else {
+        mem_query_ok++;
+        rc=0xCC01u;
+        for (int i=0;i<mem_region_count;i++) {
+            uint64_t end=mem_regions[i].addr+mem_regions[i].size;
+            if (addr<end) {
+                if (mem_regions[i].addr>addr) { out->addr=addr; out->size=mem_regions[i].addr-addr; }
+                else { out->addr=mem_regions[i].addr; out->size=mem_regions[i].size; out->type=mem_regions[i].type; out->attr=mem_regions[i].attr; out->perm=mem_regions[i].perm; }
+                rc=0;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&fx);
+    return rc;
+}
+static uint32_t svcReadDebugProcessMemory(void *buf, uint32_t debug, uint64_t addr, size_t size) {
+    (void)debug;
+    pthread_mutex_lock(&fx);
+    mem_read_calls++;
+    uint32_t rc;
+    if (!mem_handle_open) rc=KERNELRESULT(InvalidHandle);
+    else if (mem_read_fault_rc && mem_read_ok>=mem_read_fault_after) {
+        rc=mem_read_fault_rc;
+        if (rc==0x41001u) mem_fx_terminated=1;
+    } else {
+        mem_read_ok++;
+        uint8_t *p=buf;
+        for (size_t i=0;i<size;i++) p[i]=(uint8_t)((addr+(uint64_t)i)&0xff);
+        rc=0;
+    }
+    pthread_mutex_unlock(&fx);
+    return rc;
+}
+
+/* Thread primitives: the pump runs as a real pthread so the wait/wake and
+ * cancel/join teardown paths execute on host exactly as on device. */
+static void *host_thread_trampoline(void *p) {
+    Thread *t=p;
+    t->entry(t->arg);
+    pthread_mutex_lock(&fx);
+    mem_pump_exits++;
+    pthread_mutex_unlock(&fx);
+    return NULL;
+}
+static uint32_t threadCreate(Thread *t, void (*entry)(void *), void *arg, void *stack, size_t stack_sz, int prio, int cpuid) {
+    (void)stack; (void)stack_sz; (void)prio; (void)cpuid;
+    t->handle=HOST_THREAD_HANDLE;
+    t->tid=(pthread_t)0;
+    t->running=0;
+    t->entry=entry;
+    t->arg=arg;
+    host_thread_registry=t;
+    return 0;
+}
+static uint32_t threadStart(Thread *t) {
+    if (pthread_create(&t->tid,NULL,host_thread_trampoline,t)) return 1;
+    pthread_mutex_lock(&fx);
+    mem_thread_starts++;
+    t->running=1;
+    pthread_mutex_unlock(&fx);
+    return 0;
+}
+static uint32_t threadWaitForExit(Thread *t) {
+    if (t->running) { pthread_join(t->tid,NULL); t->running=0; }
+    return 0;
+}
+static uint32_t threadClose(Thread *t) { return threadWaitForExit(t); }
+
+/* The production core: sa_mem_app_pid, sa_mem_attach, sa_mem_detach,
+ * sa_mem_poll, sa_mem_query, sa_mem_read, the drain/continue state machine
+ * and the event pump, compiled verbatim from native/shim.c. */
+#define SA_MEM_HOST 1
+#include "../native/shim.c"
+
+void host_mem_reset(void) {
+    /* Join any pump and close any handle left over by a previous test. */
+    sa_mem_detach();
+    sa_mem_host_reset();
+    pthread_mutex_lock(&fx);
+    mem_pid=mem_title=0;
+    mem_main_base=mem_main_size=mem_heap_base=mem_heap_size=0;
+    mem_alias_base=mem_alias_size=mem_aslr_base=mem_aslr_size=0;
+    mem_app_rc=mem_app_stage=mem_attach_rc=mem_attach_stage=0;
+    mem_read_fault_rc=mem_read_fault_after=mem_read_ok=0;
+    mem_query_fault_rc=mem_query_fault_after=mem_query_ok=0;
+    mem_threads=4;
+    mem_attach_exit=mem_busy_race=0;
+    mem_region_count=0;
+    mem_handle_open=0;
+    mem_exit_pending=0;
+    mem_try_busy=0;
+    fx_cancel=fx_stopped=mem_fx_terminated=0;
+    mem_evq_head=mem_evq_count=0;
+    mem_attach_calls=mem_detach_calls=mem_read_calls=0;
+    mem_continue_calls=mem_last_flags=mem_events_drained=0;
+    mem_thread_starts=mem_pump_exits=0;
+    mem_reboot_saw_handle=0;
+    pthread_mutex_unlock(&fx);
+}
+void host_mem_set_app(uint64_t pid, uint64_t title_id, uint32_t rc, uint32_t stage) {
+    pthread_mutex_lock(&fx);
+    mem_pid=pid; mem_title=title_id; mem_app_rc=rc; mem_app_stage=stage;
+    pthread_mutex_unlock(&fx);
+}
+void host_mem_set_attach_fault(uint32_t rc, uint32_t stage) {
+    pthread_mutex_lock(&fx);
+    mem_attach_rc=rc; mem_attach_stage=stage;
+    pthread_mutex_unlock(&fx);
+}
+void host_mem_set_attach_exit(int exit) { pthread_mutex_lock(&fx); mem_attach_exit=exit; pthread_mutex_unlock(&fx); }
+void host_mem_set_threads(uint32_t threads) { pthread_mutex_lock(&fx); mem_threads=threads; pthread_mutex_unlock(&fx); }
+void host_mem_set_busy_race(uint32_t races) { pthread_mutex_lock(&fx); mem_busy_race=races; pthread_mutex_unlock(&fx); }
+void host_mem_set_bases(uint64_t main_b, uint64_t main_s, uint64_t heap_b, uint64_t heap_s,
+                        uint64_t alias_b, uint64_t alias_s, uint64_t aslr_b, uint64_t aslr_s) {
+    pthread_mutex_lock(&fx);
+    mem_main_base=main_b; mem_main_size=main_s; mem_heap_base=heap_b; mem_heap_size=heap_s;
+    mem_alias_base=alias_b; mem_alias_size=alias_s; mem_aslr_base=aslr_b; mem_aslr_size=aslr_s;
+    pthread_mutex_unlock(&fx);
+}
+void host_mem_add_region(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm) {
+    pthread_mutex_lock(&fx);
+    if (mem_region_count>=512) { pthread_mutex_unlock(&fx); return; }
+    int i=mem_region_count;
+    while (i>0 && mem_regions[i-1].addr>addr) { mem_regions[i]=mem_regions[i-1]; i--; }
+    mem_regions[i].addr=addr; mem_regions[i].size=size;
+    mem_regions[i].type=type; mem_regions[i].attr=0; mem_regions[i].perm=perm; mem_regions[i].pad=0;
+    mem_region_count++;
+    pthread_mutex_unlock(&fx);
+}
+void host_mem_set_read_fault(uint32_t rc, uint32_t after_calls) {
+    pthread_mutex_lock(&fx);
+    mem_read_fault_rc=rc; mem_read_fault_after=after_calls;
+    pthread_mutex_unlock(&fx);
+}
+void host_mem_set_query_fault(uint32_t rc, uint32_t after_calls) {
+    pthread_mutex_lock(&fx);
+    mem_query_fault_rc=rc; mem_query_fault_after=after_calls;
+    pthread_mutex_unlock(&fx);
+}
+void host_mem_trigger_exit(int pending) {
+    if (!pending) return;
+    pthread_mutex_lock(&fx);
+    if (mem_handle_open) host_evq_push(2,0,0); /* ExitProcess, flags=0 */
+    pthread_mutex_unlock(&fx);
+}
+void host_mem_set_try_busy(int busy) { mem_try_busy=busy; }
+void host_mem_queue_event(uint32_t type, uint32_t flags, uint32_t exc) {
+    pthread_mutex_lock(&fx);
+    host_evq_push(type,flags,exc);
+    pthread_mutex_unlock(&fx);
+}
+uint32_t host_mem_stat(uint32_t which) {
+    pthread_mutex_lock(&fx);
+    uint32_t v;
+    switch (which) {
+        case 0: v=mem_attach_calls; break;
+        case 1: v=mem_detach_calls; break;
+        case 2: v=mem_read_calls; break;
+        case 3: v=(uint32_t)mem_handle_open; break;
+        case 4: v=(uint32_t)mem_reboot_saw_handle; break;
+        case 5: v=mem_continue_calls; break;
+        case 6: v=(uint32_t)fx_stopped; break;
+        case 7: v=mem_events_drained; break;
+        case 8: v=mem_last_flags; break;
+        case 9: v=mem_thread_starts; break;
+        default: v=mem_pump_exits; break; /* 10 */
+    }
+    pthread_mutex_unlock(&fx);
+    return v;
 }

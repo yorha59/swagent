@@ -12,6 +12,40 @@ extern "C" {
     fn host_launch_result(rc: u32);
     fn host_process_reset(fail: u32);
     fn host_process_stat(n: u32) -> u32;
+    fn host_mem_reset();
+    fn host_mem_set_app(pid: u64, title_id: u64, rc: u32, stage: u32);
+    fn host_mem_set_attach_fault(rc: u32, stage: u32);
+    fn host_mem_set_bases(
+        main_b: u64,
+        main_s: u64,
+        heap_b: u64,
+        heap_s: u64,
+        alias_b: u64,
+        alias_s: u64,
+        aslr_b: u64,
+        aslr_s: u64,
+    );
+    fn host_mem_add_region(addr: u64, size: u64, kind: u32, perm: u32);
+    fn host_mem_set_read_fault(rc: u32, after_calls: u32);
+    fn host_mem_set_query_fault(rc: u32, after_calls: u32);
+    fn host_mem_trigger_exit(pending: i32);
+    fn host_mem_set_try_busy(busy: i32);
+    fn host_mem_set_attach_exit(exit: u32);
+    fn host_mem_set_threads(threads: u32);
+    fn host_mem_set_busy_race(races: u32);
+    fn host_mem_queue_event(kind: u32, flags: u32, exc: u32);
+    fn host_mem_stat(which: u32) -> u32;
+}
+/// Bounded convergence wait: the event pump drains events and closes handles
+/// asynchronously, so tests wait for the observable end state, never skip.
+fn wait_for(deadline_ms: u64, converged: impl Fn() -> bool) -> bool {
+    for _ in 0..deadline_ms {
+        if converged() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    converged()
 }
 fn server(body: Vec<u8>, chunked: bool, truncate: bool) -> (String, std::thread::JoinHandle<()>) {
     let listener = test_transport::HttpListener::bind("127.0.0.1:0").unwrap();
@@ -596,7 +630,7 @@ fn ping_version_status_and_busy_while_install_worker_is_blocked() {
     let mut line = String::new();
     for (command, expected) in [
         ("ping", "pong\r\n"),
-        ("version", "swagent-1.35-rs sys\r\n"),
+        ("version", "swagent-1.36-rs sys\r\n"),
         ("status", "status: downloading rx=0 total=0\r\n"),
     ] {
         protocol::test_receive(command);
@@ -1650,7 +1684,7 @@ fn nro_version_and_bare_quit() {
         protocol::test_receive("version");
         let mut line = String::new();
         client.read_line(&mut line).unwrap();
-        assert_eq!(line, format!("swagent-1.35-rs {}\r\n", if nro==1 { "nro" } else { "sys" }));
+        assert_eq!(line, format!("swagent-1.36-rs {}\r\n", if nro==1 { "nro" } else { "sys" }));
         protocol::test_receive("quit   ");
         line.clear();
         client.read_line(&mut line).unwrap();
@@ -1665,7 +1699,7 @@ fn nro_version_and_bare_quit() {
 
 #[test]
 fn boot_log_format_and_installed_confirmation() {
-    assert_eq!(log::boot_line(12345).str(),"boot uptime_ms=12345 version=swagent-1.35-rs");
+    assert_eq!(log::boot_line(12345).str(),"boot uptime_ms=12345 version=swagent-1.36-rs");
     assert_eq!(installed::parse("installed").unwrap(),None);
     assert_eq!(installed::parse("installed del 430000000000000B del-430000000000000B-confirm").unwrap(),Some(0x430000000000000b));
     for line in ["installed del 430000000000000B", "installed del 430000000000000B confirm", "installed del 430000000000000B del-430000000000000b-confirm", "installed del xyz del-xyz-confirm", "installed extra", "installed del 430000000000000B del-430000000000000B-confirm extra"] {
@@ -2519,4 +2553,1140 @@ fn screenshot_wire_success_errors_and_fetch() {
     line.clear();reader.read_line(&mut line).unwrap();assert_eq!(line,"cat: end\r\n");
     fetch.join().unwrap();
     std::fs::remove_file("build/host-sd/switch/swagent.jpg").unwrap();
+}
+
+#[test]
+fn mem_spec_and_len_validation() {
+    assert_eq!(mem::parse_spec("main+0x0"), Ok(mem::Spec::Main(0)));
+    assert_eq!(mem::parse_spec("main+0X10"), Ok(mem::Spec::Main(0x10)));
+    assert_eq!(mem::parse_spec("heap+0x1aF"), Ok(mem::Spec::Heap(0x1af)));
+    assert_eq!(mem::parse_spec("abs:0X8000"), Ok(mem::Spec::Abs(0x8000)));
+    assert_eq!(
+        mem::parse_spec("abs:0x0123456789abcdef"),
+        Ok(mem::Spec::Abs(0x0123456789abcdef))
+    );
+    for bad in ["", "main", "main+", "main+0", "main+0x", "main+0x0x", "main+0x0 ", " main+0x0",
+                "heap", "heap+0X", "alias+0x0", "abs", "abs:", "abs:0", "abs:0x", "abs:0xg",
+                "abs:0x0123456789abcdef0", "MAIN+0x0", "main+0x12345678901234567"] {
+        assert!(mem::parse_spec(bad).is_err(), "{bad}");
+    }
+    assert_eq!(mem::parse_len("1"), Ok(1));
+    assert_eq!(mem::parse_len("16"), Ok(16));
+    assert_eq!(mem::parse_len("4194304"), Ok(mem::READ_MAX));
+    assert_eq!(mem::parse_len("0x1"), Ok(1));
+    assert_eq!(mem::parse_len("0X10"), Ok(16));
+    assert_eq!(mem::parse_len("0x400000"), Ok(mem::READ_MAX));
+    assert_eq!(mem::parse_len("0"), Err(Error("invalid length", 0)));
+    assert_eq!(
+        mem::parse_len("4194305"),
+        Err(Error("length exceeds limit 4194304", 0))
+    );
+    assert_eq!(
+        mem::parse_len("0x400001"),
+        Err(Error("length exceeds limit 4194304", 0))
+    );
+    for bad in ["", "-1", "+1", "1.5", "0b1", "abc", "0x", "0xg", " 1", "1 ",
+                "0x12345678901234567", "18446744073709551616"] {
+        assert!(mem::parse_len(bad).is_err(), "{bad}");
+    }
+    assert!(mem::parse_len("0x1000000000000000").is_err());
+}
+
+#[test]
+fn mem_attach_status_idempotency_and_detach() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    unsafe { host_mem_reset() };
+    mem::test_reset();
+    unsafe {
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+    }
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    let ok = "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n";
+    let attached =
+        "mem: attached pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n";
+    for (command, expected, attach_calls, detach_calls) in [
+        ("mem", "mem: detached\r\n", 0u32, 0u32),
+        ("mem attach", ok, 1, 0),
+        ("mem attach", ok, 1, 0),
+        ("mem", attached, 1, 0),
+        ("mem detach", "mem: ok detached\r\n", 1, 1),
+        ("mem", "mem: detached\r\n", 1, 1),
+        ("mem detach", "mem: ok detached\r\n", 1, 1),
+    ] {
+        protocol::test_receive(command);
+        protocol::test_run_one();
+        let mut line = String::new();
+        client.read_line(&mut line).unwrap();
+        assert_eq!(line, expected, "{command}");
+        // Idempotent re-attach performs no second C attach and no detach.
+        assert_eq!(unsafe { host_mem_stat(0) }, attach_calls, "{command}");
+        assert_eq!(unsafe { host_mem_stat(1) }, detach_calls, "{command}");
+    }
+    assert_eq!(unsafe { host_mem_stat(3) }, 0);
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_attach_fault_paths() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    for (app_pid, app_rc, app_stage, attach_rc, attach_stage, attach_exit, process_fail, expected) in [
+        (100u64, 77u32, 1u32, 0u32, 0u32, 0u32, 0u32, "mem: error initialize pm:dmnt rc=77\r\n"),
+        (100, 527, 2, 0, 0, 0, 0, "mem: error no application running rc=527\r\n"),
+        (0, 0, 0, 0, 0, 0, 0, "mem: error no application running rc=527\r\n"),
+        (456, 0, 0, 0, 0, 0, 0, "mem: error refusing self rc=0\r\n"),
+        (456, 0, 0, 0, 0, 0, 1, "mem: error get own pid rc=77\r\n"),
+        (100, 0, 0, 0x41001, 1, 0, 0, "mem: error target process exited rc=0\r\n"),
+        (100, 0, 0, 0x10201, 1, 0, 0, "mem: error debugger busy rc=66049\r\n"),
+        (100, 0, 0, 0xF401, 1, 0, 0, "mem: error debugger busy rc=62465\r\n"),
+        (100, 0, 0, 0x10401, 1, 0, 0, "mem: error debug attach rc=66561\r\n"),
+        (100, 0, 0, 0xFA01, 1, 0, 0, "mem: error debug attach refused rc=64001\r\n"),
+        (100, 0, 0, 0xF001, 1, 0, 0, "mem: error debug attach refused rc=61441\r\n"),
+        (100, 0, 0, 0xE401, 1, 0, 0, "mem: error debug attach refused rc=58369\r\n"),
+        (100, 0, 0, 999, 1, 0, 0, "mem: error debug attach rc=999\r\n"),
+        (100, 0, 0, 0x41001, 2, 0, 0, "mem: error target process exited rc=0\r\n"),
+        (100, 0, 0, 77, 2, 0, 0, "mem: error continue debug event rc=77\r\n"),
+        (100, 0, 0, 0, 0, 1, 0, "mem: error target process exited rc=0\r\n"),
+        (100, 0, 0, 123, 3, 0, 0, "mem: error initialize ldr:dmnt rc=123\r\n"),
+        (100, 0, 0, 124, 4, 0, 0, "mem: error get module info rc=124\r\n"),
+        (100, 0, 0, 125, 5, 0, 0, "mem: error get heap base rc=125\r\n"),
+    ] {
+        unsafe {
+            host_mem_reset();
+            host_process_reset(process_fail);
+            host_mem_set_app(app_pid, 0x0100123400000000, app_rc, app_stage);
+            host_mem_set_attach_fault(attach_rc, attach_stage);
+            host_mem_set_attach_exit(attach_exit);
+        }
+        mem::test_reset();
+        protocol::test_receive("mem attach");
+        protocol::test_run_one();
+        let mut line = String::new();
+        client.read_line(&mut line).unwrap();
+        assert_eq!(line, expected);
+        // Every failed attach leaves the debug handle closed.
+        assert_eq!(unsafe { host_mem_stat(3) }, 0, "{expected}");
+        protocol::test_receive("mem");
+        protocol::test_run_one();
+        line.clear();
+        client.read_line(&mut line).unwrap();
+        assert_eq!(line, "mem: detached\r\n", "{expected}");
+    }
+    unsafe { host_process_reset(0) };
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_game_switch_and_process_exit_detection() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    unsafe {
+        host_mem_reset();
+        host_process_reset(0);
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+    }
+    mem::test_reset();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    protocol::test_receive("mem attach");
+    protocol::test_run_one();
+    let mut line = String::new();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(
+        line,
+        "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+    );
+    // A new foreground PID detaches the old handle before attaching the new one.
+    unsafe { host_mem_set_app(200, 0x0100123400000001, 0, 0) };
+    protocol::test_receive("mem attach");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(
+        line,
+        "mem: ok pid=200 title=0100123400000001 main=0x800000 heap=0x60000000\r\n"
+    );
+    assert_eq!(unsafe { host_mem_stat(0) }, 2);
+    assert_eq!(unsafe { host_mem_stat(1) }, 1);
+    assert_eq!(unsafe { host_mem_stat(3) }, 1);
+    // Target exit: the pump (or the poll inside the next command) drains the
+    // ExitProcess event; the pump owns the handle close.
+    unsafe { host_mem_trigger_exit(1) };
+    protocol::test_receive("mem read main+0x0 16");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: error target process exited rc=0\r\n");
+    assert_eq!(unsafe { host_mem_stat(2) }, 0);
+    assert!(wait_for(2000, || unsafe { host_mem_stat(3) } == 0));
+    protocol::test_receive("mem");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: detached\r\n");
+    assert_eq!(unsafe { host_mem_stat(3) }, 0);
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_watchdog_auto_detaches_on_exit_and_ignores_stale_gen() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    unsafe {
+        host_mem_reset();
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+    }
+    mem::test_reset();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    protocol::test_receive("mem attach");
+    protocol::test_run_one();
+    let mut line = String::new();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(
+        line,
+        "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+    );
+    // A contended C lock makes the non-blocking watchdog tick a no-op.
+    unsafe { host_mem_set_try_busy(1) };
+    mem::watchdog_tick();
+    assert_eq!(unsafe { host_mem_stat(3) }, 1);
+    protocol::test_receive("mem");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(
+        line,
+        "mem: attached pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+    );
+    // A clean tick observes ExitProcess and clears state of the matching generation.
+    let marker = "mem: auto-detached; target process exited";
+    let count = || {
+        let mut n = 0usize;
+        log::dump(1000, |s| n += (s == marker.as_bytes()) as usize);
+        n
+    };
+    let before = count();
+    unsafe {
+        host_mem_set_try_busy(0);
+        host_mem_trigger_exit(1);
+    }
+    // The try-lock tick may lose the race to the pump draining the event;
+    // retry until the pump has closed the handle. Exactly one clear fires.
+    for _ in 0..2000 {
+        mem::watchdog_tick();
+        if unsafe { host_mem_stat(3) } == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(unsafe { host_mem_stat(3) }, 0);
+    assert_eq!(count(), before + 1);
+    protocol::test_receive("mem");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: detached\r\n");
+    // A generation-checked clear never fires without matching attached state:
+    // the guard leaves a stale notification (no attached generation) ignored.
+    unsafe { host_mem_trigger_exit(1) };
+    mem::watchdog_tick();
+    assert_eq!(count(), before + 1);
+    protocol::test_receive("mem");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: detached\r\n");
+    mem::test_reset();
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_map_classification_filtering_and_truncation() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    unsafe { host_mem_reset() };
+    mem::test_reset();
+    unsafe {
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+        host_mem_add_region(0x800000, 0x100000, 3, 5);
+        host_mem_add_region(0x900000, 0x80000, 0x14, 1);
+        host_mem_add_region(0x980000, 0x80000, 4, 3);
+        host_mem_add_region(0x5000000, 0x1000, 0x10, 0);
+        host_mem_add_region(0x5001000, 0x1000, 0, 0);
+        host_mem_add_region(0x5002000, 0x1000, 1, 1);
+        host_mem_add_region(0x5003000, 0x1000, 2, 0);
+        host_mem_add_region(0x60000000, 0x100000, 5, 3);
+        host_mem_add_region(0x71000000, 0x10000, 0x0B, 1);
+        host_mem_add_region(0x80000000, 0x100000, 0x0D, 3);
+        host_mem_add_region(0x90000000, 0x1000, 6, 7);
+    }
+    let attach = |client: &mut BufReader<UnixStream>| {
+        protocol::test_receive("mem attach");
+        protocol::test_run_one();
+        let mut line = String::new();
+        client.read_line(&mut line).unwrap();
+        assert_eq!(
+            line,
+            "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+        );
+    };
+    let read_map = |client: &mut BufReader<UnixStream>| -> Vec<String> {
+        protocol::test_receive("mem map");
+        // The 262-line map exceeds the socketpair buffer: drain concurrently.
+        let worker = std::thread::spawn(protocol::test_run_one);
+        let mut lines = Vec::new();
+        loop {
+            let mut line = String::new();
+            client.read_line(&mut line).unwrap();
+            let done = line == "mem: end\r\n" || line.starts_with("mem: error ");
+            lines.push(line);
+            if done {
+                break;
+            }
+        }
+        worker.join().unwrap();
+        lines
+    };
+    // Unmapped, Reserved, Io and Perm_None guard pages are skipped; the four
+    // anchors classify their regions and the scan ends cleanly on InvalidAddress.
+    attach(&mut client);
+    let lines = read_map(&mut client);
+    let expected = [
+        "mem: base main 0x0000000000800000 0x200000",
+        "mem: base heap 0x0000000060000000 0x1000000",
+        "mem: base alias 0x0000000080000000 0x100000",
+        "mem: base aslr 0x0000000071000000 0x1000000",
+        "mem: region main 0x0000000000800000 0x100000 r-x type=0x03",
+        "mem: region main 0x0000000000900000 0x80000 r-- type=0x14",
+        "mem: region main 0x0000000000980000 0x80000 rw- type=0x04",
+        "mem: region heap 0x0000000060000000 0x100000 rw- type=0x05",
+        "mem: region aslr 0x0000000071000000 0x10000 r-- type=0x0b",
+        "mem: region alias 0x0000000080000000 0x100000 rw- type=0x0d",
+        "mem: region abs 0x0000000090000000 0x1000 rwx type=0x06",
+        "mem: end",
+    ];
+    assert_eq!(lines.len(), expected.len());
+    for (got, want) in lines.iter().zip(expected) {
+        assert_eq!(got, &std::format!("{want}\r\n"));
+    }
+    // More than 256 readable regions: exactly 256 lines, then the truncation notice.
+    unsafe {
+        host_mem_reset();
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+        host_mem_add_region(0x60000000, 0x1000, 5, 3);
+        for i in 0..300u64 {
+            host_mem_add_region(0x60001000 + i * 0x1000, 0x1000, 5, 3);
+        }
+    }
+    mem::test_reset();
+    attach(&mut client);
+    let lines = read_map(&mut client);
+    assert_eq!(lines.len(), 262);
+    assert!(lines[4..260].iter().all(|l| l.starts_with("mem: region ")));
+    assert_eq!(lines[260], "mem: truncated limit=256\r\n");
+    assert_eq!(lines[261], "mem: end\r\n");
+    // An unexpected query error aborts; InvalidAddress at address zero is an error,
+    // while InvalidAddress past zero is the clean end-of-scan stop covered above.
+    for (rc, expected) in [
+        (77u32, "mem: error query memory rc=77\r\n"),
+        (0xCC01u32, "mem: error query memory rc=52225\r\n"),
+    ] {
+        unsafe {
+            host_mem_reset();
+            host_mem_set_app(100, 0x0100123400000000, 0, 0);
+            host_mem_set_bases(
+                0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+                0x1000000,
+            );
+            host_mem_add_region(0x800000, 0x1000, 3, 5);
+            host_mem_set_query_fault(rc, 0);
+        }
+        mem::test_reset();
+        attach(&mut client);
+        let lines = read_map(&mut client);
+        assert_eq!(lines.len(), 5, "rc={rc}");
+        assert!(lines[0].starts_with("mem: base main"));
+        assert_eq!(lines[4], expected, "rc={rc}");
+    }
+    mem::test_reset();
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_read_framing_md5_spanning_and_limits() {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    unsafe {
+        host_mem_reset();
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+        host_mem_add_region(0x800000, 0x100000, 3, 5);
+        host_mem_add_region(0x900000, 0x100000, 0x14, 1);
+        host_mem_add_region(0x60000000, 0x400000, 5, 3);
+    }
+    mem::test_reset();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut reader = BufReader::new(client);
+    protocol::test_receive("mem attach");
+    protocol::test_run_one();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(
+        line,
+        "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+    );
+    // Small reads through every spec form: exact bytes, MD5 and frame terminators.
+    for (spec, base) in [
+        ("main+0x10", 0x800010u64),
+        ("heap+0x0", 0x60000000u64),
+        ("abs:0X00800000", 0x800000u64),
+    ] {
+        protocol::test_receive(&std::format!("mem read {spec} 32"));
+        protocol::test_run_one();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "mem: begin 32\r\n", "{spec}");
+        let mut bytes = [0u8; 32];
+        reader.read_exact(&mut bytes).unwrap();
+        for (i, b) in bytes.iter().enumerate() {
+            assert_eq!(*b, ((base + i as u64) & 0xff) as u8, "{spec} byte {i}");
+        }
+        let mut hash = md5::Md5::new();
+        hash.update(&bytes);
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(
+            line,
+            std::format!("mem: md5 {}\r\n", hash.finish().str()),
+            "{spec}"
+        );
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "mem: end\r\n", "{spec}");
+    }
+    // A read spanning adjacent readable segments with differing permissions.
+    let len = 0x180000;
+    protocol::test_receive(&std::format!("mem read main+0x0 {len}"));
+    let worker = std::thread::spawn(protocol::test_run_one);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, std::format!("mem: begin {len}\r\n"));
+    let mut bytes = vec![0u8; len];
+    reader.read_exact(&mut bytes).unwrap();
+    for (i, b) in bytes.iter().enumerate() {
+        assert_eq!(*b, ((0x800000u64 + i as u64) & 0xff) as u8, "span byte {i}");
+    }
+    let mut hash = md5::Md5::new();
+    hash.update(&bytes);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, std::format!("mem: md5 {}\r\n", hash.finish().str()));
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: end\r\n");
+    worker.join().unwrap();
+    // The full 4 MiB cap streams on a concurrent reader thread.
+    let before = unsafe { host_mem_stat(2) };
+    protocol::test_receive("mem read heap+0x0 4194304");
+    let worker = std::thread::spawn(protocol::test_run_one);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: begin 4194304\r\n");
+    let mut bytes = vec![0u8; 4194304];
+    reader.read_exact(&mut bytes).unwrap();
+    for (i, b) in bytes.iter().enumerate() {
+        assert_eq!(*b, ((0x60000000u64 + i as u64) & 0xff) as u8, "4 MiB byte {i}");
+    }
+    let mut hash = md5::Md5::new();
+    hash.update(&bytes);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, std::format!("mem: md5 {}\r\n", hash.finish().str()));
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: end\r\n");
+    worker.join().unwrap();
+    assert_eq!(unsafe { host_mem_stat(2) }, before + 16); // 16 x 256 KiB chunks
+    // An over-cap length is rejected before attach state, query or read.
+    protocol::test_receive("mem read heap+0x0 4194305");
+    protocol::test_run_one();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: error length exceeds limit 4194304 rc=0\r\n");
+    assert_eq!(unsafe { host_mem_stat(2) }, before + 16);
+    mem::test_reset();
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_read_unmapped_toctou_and_error_paths() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    let run = |client: &mut BufReader<UnixStream>, command: &str| -> String {
+        protocol::test_receive(command);
+        protocol::test_run_one();
+        let mut line = String::new();
+        client.read_line(&mut line).unwrap();
+        line
+    };
+    // Detached read.
+    unsafe { host_mem_reset() };
+    mem::test_reset();
+    assert_eq!(
+        run(&mut client, "mem read main+0x0 16"),
+        "mem: error not attached rc=0\r\n"
+    );
+    // Bad usage and argument forms.
+    for (command, expected) in [
+        ("mem read", "mem: error usage: mem [attach|detach|map|read <spec> <len>] rc=0\r\n"),
+        ("mem read main+0x0", "mem: error usage: mem [attach|detach|map|read <spec> <len>] rc=0\r\n"),
+        ("mem read main+0x0 4 x", "mem: error usage: mem [attach|detach|map|read <spec> <len>] rc=0\r\n"),
+        ("mem foo", "mem: error usage: mem [attach|detach|map|read <spec> <len>] rc=0\r\n"),
+        ("mem attach x", "mem: error usage: mem [attach|detach|map|read <spec> <len>] rc=0\r\n"),
+        ("mem detach x", "mem: error usage: mem [attach|detach|map|read <spec> <len>] rc=0\r\n"),
+        ("mem map x", "mem: error usage: mem [attach|detach|map|read <spec> <len>] rc=0\r\n"),
+        ("mem read bogus 16", "mem: error invalid address spec rc=0\r\n"),
+        ("mem read main+0x0 0", "mem: error invalid length rc=0\r\n"),
+        ("mem read main+0x0 x", "mem: error invalid length rc=0\r\n"),
+    ] {
+        assert_eq!(run(&mut client, command), expected, "{command}");
+    }
+    // A Perm_None guard page inside the range rejects the whole read.
+    for regions in [
+        [(0x800000u64, 0x1000u64, 3u32, 5u32), (0x801000, 0x1000, 4, 0)],
+        [(0x800000, 0x1000, 3, 5), (0x802000, 0x1000, 3, 5)],
+    ] {
+        unsafe {
+            host_mem_reset();
+            host_mem_set_app(100, 0x0100123400000000, 0, 0);
+            host_mem_set_bases(
+                0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+                0x1000000,
+            );
+            for (addr, size, kind, perm) in regions {
+                host_mem_add_region(addr, size, kind, perm);
+            }
+        }
+        mem::test_reset();
+        assert_eq!(
+            run(&mut client, "mem attach"),
+            "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+        );
+        assert_eq!(
+            run(&mut client, "mem read main+0x0 8192"),
+            "mem: error unmapped or unreadable rc=0\r\n"
+        );
+        assert_eq!(unsafe { host_mem_stat(2) }, 0);
+        // u64 overflow on the spec offset and on addr + len.
+        assert_eq!(
+            run(&mut client, "mem read abs:0xffffffffffffffff 16"),
+            "mem: error address overflow rc=0\r\n"
+        );
+        assert_eq!(
+            run(&mut client, "mem read main+0xffffffffffffffff 1"),
+            "mem: error address overflow rc=0\r\n"
+        );
+        assert_eq!(unsafe { host_mem_stat(2) }, 0);
+    }
+    // TOCTOU: svcReadDebugProcessMemory fails after the query walk passed.
+    unsafe {
+        host_mem_reset();
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+        host_mem_add_region(0x800000, 0x80000, 3, 5);
+        host_mem_set_read_fault(77, 1);
+    }
+    mem::test_reset();
+    assert_eq!(
+        run(&mut client, "mem attach"),
+        "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+    );
+    // The first reply byte is the error: zero "mem: begin" was sent.
+    assert_eq!(
+        run(&mut client, "mem read main+0x0 524288"),
+        "mem: error read memory rc=77\r\n"
+    );
+    assert_eq!(unsafe { host_mem_stat(2) }, 2);
+    mem::test_reset();
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_lifecycle_cleanup_on_quit_kill_and_reboot() {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    unsafe extern "C" {
+        fn host_reboot_reset();
+        fn host_reboot_stat(n: i32) -> i32;
+    }
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    unsafe {
+        host_mem_reset();
+        host_process_reset(0);
+        host_reboot_reset();
+        host_mem_set_app(123, 0x0100123400000000, 0, 0);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+    }
+    mem::test_reset();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    let attached = |client: &mut BufReader<UnixStream>| {
+        protocol::test_receive("mem attach");
+        protocol::test_run_one();
+        let mut line = String::new();
+        client.read_line(&mut line).unwrap();
+        assert_eq!(
+            line,
+            "mem: ok pid=123 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+        );
+    };
+    // kill <pid> detaches the attached PID before sa_terminate.
+    attached(&mut client);
+    assert_eq!(unsafe { host_mem_stat(3) }, 1);
+    protocol::test_receive("kill 123");
+    protocol::test_run_one();
+    let mut line = String::new();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "kill: ok 123\r\n");
+    assert_eq!(unsafe { host_process_stat(0) }, 123);
+    assert_eq!(unsafe { host_mem_stat(3) }, 0);
+    // quit <title-id> of the attached PID detaches before sa_terminate.
+    attached(&mut client);
+    assert_eq!(unsafe { host_mem_stat(3) }, 1);
+    unsafe { host_process_reset(0) };
+    protocol::test_receive("quit 0100123400000000");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "quit: ok 123\r\n");
+    assert_eq!(unsafe { host_process_stat(0) }, 123);
+    assert_eq!(unsafe { host_mem_stat(3) }, 0);
+    // reboot detaches before the bpc request.
+    attached(&mut client);
+    assert_eq!(unsafe { host_mem_stat(3) }, 1);
+    protocol::test_receive("reboot");
+    let worker = std::thread::spawn(protocol::test_run_one);
+    let mut receipt = String::new();
+    client.read_to_string(&mut receipt).unwrap();
+    assert_eq!(receipt, "reboot: ok\r\n");
+    worker.join().unwrap();
+    assert_eq!(unsafe { host_reboot_stat(0) }, 1);
+    assert_eq!(unsafe { host_mem_stat(4) }, 0); // handle closed when bpc was called
+    assert_eq!(unsafe { host_mem_stat(3) }, 0);
+    // Bare quit closes only the client; the debug handle survives.
+    let (server2, client2) = UnixStream::pair().unwrap();
+    client2
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server2.as_raw_fd());
+    let mut client2 = BufReader::new(client2);
+    attached(&mut client2);
+    assert_eq!(unsafe { host_mem_stat(3) }, 1);
+    protocol::test_receive("quit");
+    line.clear();
+    client2.read_line(&mut line).unwrap();
+    assert_eq!(line, "quit: ok\r\n");
+    line.clear();
+    assert_eq!(client2.read_line(&mut line).unwrap(), 0);
+    assert_eq!(unsafe { host_mem_stat(3) }, 1);
+    mem::test_reset();
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_attach_drains_debugger_attached_burst_and_continues() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    unsafe {
+        host_mem_reset();
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_threads(4);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+    }
+    mem::test_reset();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    let ok = "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n";
+    protocol::test_receive("mem attach");
+    protocol::test_run_one();
+    let mut line = String::new();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, ok);
+    // The mandatory attach burst (CreateProcess + CreateThread x 4 +
+    // Exception(DebuggerAttached, Stopped)) is drained in full and continued
+    // with ExceptionHandled|ContinueAll (0x5); the target keeps running.
+    assert_eq!(unsafe { host_mem_stat(7) }, 6);
+    assert_eq!(unsafe { host_mem_stat(5) }, 1);
+    assert_eq!(unsafe { host_mem_stat(8) }, 5);
+    assert_eq!(unsafe { host_mem_stat(6) }, 0);
+    assert_eq!(unsafe { host_mem_stat(3) }, 1);
+    assert_eq!(unsafe { host_mem_stat(9) }, 1); // the event pump is live
+    // Idempotent re-attach neither re-attaches nor continues again.
+    protocol::test_receive("mem attach");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, ok);
+    assert_eq!(unsafe { host_mem_stat(0) }, 1);
+    assert_eq!(unsafe { host_mem_stat(5) }, 1);
+    protocol::test_receive("mem detach");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: ok detached\r\n");
+    // svcCancelSynchronization + join retire the pump thread.
+    assert!(wait_for(2000, || unsafe { host_mem_stat(10) } == 1));
+    assert_eq!(unsafe { host_mem_stat(3) }, 0);
+    mem::test_reset();
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_attach_80_thread_process_drains_fully() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    unsafe {
+        host_mem_reset();
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_threads(80);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+    }
+    mem::test_reset();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    protocol::test_receive("mem attach");
+    protocol::test_run_one();
+    let mut line = String::new();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(
+        line,
+        "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+    );
+    // 82 initial events (1 + 80 + 1) exceed the old 64-event cap; leaving any
+    // queued would make svcContinueDebugEvent fail with ResultBusy.
+    assert_eq!(unsafe { host_mem_stat(7) }, 82);
+    assert_eq!(unsafe { host_mem_stat(5) }, 1);
+    assert_eq!(unsafe { host_mem_stat(6) }, 0);
+    protocol::test_receive("mem detach");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: ok detached\r\n");
+    assert!(wait_for(2000, || unsafe { host_mem_stat(10) } == 1));
+    mem::test_reset();
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_late_thread_events_are_continued_not_exit() {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    unsafe {
+        host_mem_reset();
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+        host_mem_add_region(0x800000, 0x100000, 3, 5);
+    }
+    mem::test_reset();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    protocol::test_receive("mem attach");
+    protocol::test_run_one();
+    let mut line = String::new();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(
+        line,
+        "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+    );
+    // Each stopped CreateThread / ExitThread / Exception event suspends the
+    // target; the pump drains and continues it instead of reporting exit.
+    for (kind, exc, drained, continues) in [
+        (1u32, 0u32, 7u32, 2u32), // CreateThread, Stopped
+        (3, 0, 8, 3),             // ExitThread, Stopped
+        (4, 7, 9, 4),             // Exception(DebuggerBreak), Stopped
+    ] {
+        unsafe { host_mem_queue_event(kind, 1, exc) };
+        assert!(
+            wait_for(2000, || unsafe {
+                host_mem_stat(6) == 0
+                    && host_mem_stat(7) == drained
+                    && host_mem_stat(5) == continues
+            }),
+            "kind={kind}"
+        );
+        protocol::test_receive("mem");
+        protocol::test_run_one();
+        line.clear();
+        client.read_line(&mut line).unwrap();
+        assert_eq!(
+            line,
+            "mem: attached pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n",
+            "kind={kind}"
+        );
+    }
+    // Still attached: a full binary read round-trips.
+    protocol::test_receive("mem read main+0x0 16");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: begin 16\r\n");
+    let mut bytes = [0u8; 16];
+    client.read_exact(&mut bytes).unwrap();
+    for (i, b) in bytes.iter().enumerate() {
+        assert_eq!(*b, ((0x800000u64 + i as u64) & 0xff) as u8, "byte {i}");
+    }
+    let mut hash = md5::Md5::new();
+    hash.update(&bytes);
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, std::format!("mem: md5 {}\r\n", hash.finish().str()));
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: end\r\n");
+    protocol::test_receive("mem detach");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: ok detached\r\n");
+    assert!(wait_for(2000, || unsafe { host_mem_stat(10) } == 1));
+    mem::test_reset();
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_busy_race_retries_drain_and_continue() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    unsafe {
+        host_mem_reset();
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_busy_race(1);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+    }
+    mem::test_reset();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    protocol::test_receive("mem attach");
+    protocol::test_run_one();
+    let mut line = String::new();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(
+        line,
+        "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+    );
+    // The attach continue returned ResultBusy with one racing CreateThread;
+    // the retry drained it and the second continue succeeded.
+    assert_eq!(unsafe { host_mem_stat(7) }, 7);
+    assert_eq!(unsafe { host_mem_stat(5) }, 1);
+    assert_eq!(unsafe { host_mem_stat(6) }, 0);
+    // Two consecutive races inside the pump's own continue loop.
+    unsafe {
+        host_mem_set_busy_race(2);
+        host_mem_queue_event(1, 1, 0);
+    }
+    assert!(wait_for(2000, || unsafe { host_mem_stat(6) } == 0));
+    assert_eq!(unsafe { host_mem_stat(7) }, 10); // 6 + 1 queued + 2 injected
+    assert_eq!(unsafe { host_mem_stat(5) }, 2);
+    protocol::test_receive("mem detach");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: ok detached\r\n");
+    assert!(wait_for(2000, || unsafe { host_mem_stat(10) } == 1));
+    mem::test_reset();
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_query_read_process_terminated_auto_detaches() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    let attach = |client: &mut BufReader<UnixStream>| {
+        protocol::test_receive("mem attach");
+        protocol::test_run_one();
+        let mut line = String::new();
+        client.read_line(&mut line).unwrap();
+        assert_eq!(
+            line,
+            "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+        );
+    };
+    // svcQueryDebugProcessMemory returns ResultProcessTerminated.
+    unsafe {
+        host_mem_reset();
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+        host_mem_add_region(0x800000, 0x100000, 3, 5);
+        host_mem_set_query_fault(0x41001, 0);
+    }
+    mem::test_reset();
+    attach(&mut client);
+    protocol::test_receive("mem map");
+    protocol::test_run_one();
+    let mut line = String::new();
+    for _ in 0..4 {
+        client.read_line(&mut line).unwrap();
+    }
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: error target process exited rc=0\r\n");
+    assert!(wait_for(2000, || unsafe { host_mem_stat(3) } == 0));
+    protocol::test_receive("mem");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: detached\r\n");
+    // svcReadDebugProcessMemory returns ResultProcessTerminated after the
+    // query walk already passed: same mapping, zero payload bytes.
+    unsafe {
+        host_mem_reset();
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+        host_mem_add_region(0x800000, 0x100000, 3, 5);
+        host_mem_set_read_fault(0x41001, 0);
+    }
+    mem::test_reset();
+    attach(&mut client);
+    protocol::test_receive("mem read main+0x0 16");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: error target process exited rc=0\r\n");
+    assert_eq!(unsafe { host_mem_stat(2) }, 1);
+    assert!(wait_for(2000, || unsafe { host_mem_stat(3) } == 0));
+    protocol::test_receive("mem");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: detached\r\n");
+    mem::test_reset();
+    protocol::test_session(-1);
+}
+
+#[test]
+fn mem_event_pump_lifecycle_and_teardown() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::{io::AsRawFd, net::UnixStream},
+    };
+    let _guard = SERIAL.lock().unwrap();
+    setup();
+    unsafe {
+        host_mem_reset();
+        host_mem_set_app(100, 0x0100123400000000, 0, 0);
+        host_mem_set_bases(
+            0x800000, 0x200000, 0x60000000, 0x1000000, 0x80000000, 0x100000, 0x71000000,
+            0x1000000,
+        );
+    }
+    mem::test_reset();
+    let (server, client) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    protocol::test_session(server.as_raw_fd());
+    let mut client = BufReader::new(client);
+    // Attach spawns exactly one pump thread.
+    protocol::test_receive("mem attach");
+    protocol::test_run_one();
+    let mut line = String::new();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(
+        line,
+        "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+    );
+    assert_eq!(unsafe { host_mem_stat(9) }, 1);
+    // With no Rust command in flight, the pump's fake wait/wake drains the
+    // event and continues it autonomously.
+    unsafe { host_mem_queue_event(1, 1, 0) };
+    assert!(wait_for(2000, || unsafe {
+        host_mem_stat(7) == 7 && host_mem_stat(6) == 0 && host_mem_stat(5) == 2
+    }));
+    // Detach: svcCancelSynchronization wakes the pump, then it is joined.
+    protocol::test_receive("mem detach");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: ok detached\r\n");
+    assert!(wait_for(2000, || unsafe { host_mem_stat(10) } == 1));
+    // Re-attach starts a fresh pump; a second teardown retires it.
+    protocol::test_receive("mem attach");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(
+        line,
+        "mem: ok pid=100 title=0100123400000000 main=0x800000 heap=0x60000000\r\n"
+    );
+    assert_eq!(unsafe { host_mem_stat(9) }, 2);
+    assert_eq!(unsafe { host_mem_stat(10) }, 1);
+    protocol::test_receive("mem detach");
+    protocol::test_run_one();
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "mem: ok detached\r\n");
+    assert!(wait_for(2000, || unsafe { host_mem_stat(10) } == 2));
+    mem::test_reset();
+    protocol::test_session(-1);
 }

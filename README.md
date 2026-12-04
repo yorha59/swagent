@@ -11,7 +11,7 @@ Headless Atmosphere **sysmodule** that turns a Nintendo Switch into a small TCP 
 - **Title ID:** `430000000000000B`
 - **Ports:** `6000` (commands, CRLF) · `6001` (heartbeat `pong`)
 - **Stack:** Rust `no_std` staticlib + tiny C ABI shim, linked with stock libnx/devkitA64
-- **Current build string:** `swagent-1.35-rs`
+- **Current build string:** `swagent-1.36-rs`
 
 > **Disclaimer** — For consoles you own and content you are entitled to use. Ships with no keys, firmware, or proprietary Nintendo code. Not affiliated with Nintendo. Use at your own risk.
 
@@ -88,7 +88,7 @@ printf 'shot\r\n' | nc SWITCH_IP 6000
 | Command | Purpose |
 | --- | --- |
 | `ping` | `pong` |
-| `version` | `swagent-1.35-rs sys` or `... nro` |
+| `version` | `swagent-1.36-rs sys` or `... nro` |
 | `status` | short listener/health line |
 | `log [N]` | ring (+ file tail when available), then `log: end` |
 | `install URL [sd\|nand] [md5=HEX]` | Goldleaf-style NSP install via HTTP |
@@ -99,6 +99,7 @@ printf 'shot\r\n' | nc SWITCH_IP 6000
 | `ps` / `kill PID` / `launch TITLEID` / `quit TITLEID` | process helpers (`launch` needs `[am.debug] dev_function`) |
 | `installed` / `installed del …` | list / delete application records |
 | `dump …` | export installed title as NSP |
+| `mem` / `mem attach` / `mem detach` / `mem map` / `mem read SPEC LEN` | read-only memory inspection of the foreground game (`main+0x…`, `heap+0x…`, `abs:0x…`; ≤ 4 MiB, MD5-framed) |
 | `set …` / `sleep on\|off` / `wifi …` | readouts and a few console settings |
 | `reboot` | request full console power-cycle via bpc |
 
@@ -109,6 +110,19 @@ Malformed lines are discarded through the next CRLF; the stream recovers. Queue 
 ```ini
 [am.debug]
 dev_function = u8!0x1
+```
+
+`mem` is strictly read-only (`svcWriteDebugProcessMemory` is never linked into the
+artifact). Horizon allows one debugger per process: when Atmosphère's cheat engine
+(`dmnt:cht`) or another debugger already holds the game, `mem attach` reports
+`mem: error debugger busy rc=<N>` instead of closing `dmnt`'s session. To free the
+debug slot, either use a homebrew overlay that invokes `dmnt:cht`
+`ForceCloseCheatProcess`, or disable automatic cheat attachment in
+`sdmc:/atmosphere/config/system_settings.ini`:
+
+```ini
+[atmosphere]
+dmnt_cheats_enabled_by_default = u8!0x0
 ```
 
 ## Design notes

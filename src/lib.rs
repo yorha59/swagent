@@ -8,6 +8,7 @@ mod http;
 mod install;
 mod io;
 mod log;
+mod mem;
 mod heartbeat;
 mod md5;
 mod net;

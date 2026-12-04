@@ -1,4 +1,4 @@
-VERSION := 1.35
+VERSION := 1.36
 DEVKITPRO ?= $(HOME)/devkitpro
 export DEVKITPRO
 CARGO := $(HOME)/.cargo/bin/cargo

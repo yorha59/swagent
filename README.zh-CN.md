@@ -11,7 +11,7 @@
 - **Title ID：** `430000000000000B`
 - **端口：** `6000`（命令，CRLF）· `6001`（心跳 `pong`）
 - **实现：** Rust `no_std` staticlib + 薄 C ABI shim，链官方 libnx/devkitA64
-- **当前版本串：** `swagent-1.35-rs`
+- **当前版本串：** `swagent-1.36-rs`
 
 > **声明** — 仅供自有主机、合法内容。仓库不含 keys / 固件 / 任天堂专有代码。与 Nintendo 无关。风险自负。
 
@@ -74,8 +74,22 @@ printf 'shot\r\n' | nc SWITCH_IP 6000
 | `shot` / `hash` / `cat`·`put`·`ls`·`mkdir`·`rm`·`tail` | 截屏与 SD 文件 |
 | `ps` / `kill` / `launch` / `quit` | 进程（`launch` 需开 am.debug） |
 | `installed` / `dump` / `set` / `sleep` / `wifi` / `reboot` | 已装列表、导出、设置、整机重启 |
+| `mem` / `mem attach` / `mem detach` / `mem map` / `mem read SPEC LEN` | 只读查看前台游戏进程内存（`main+0x…`、`heap+0x…`、`abs:0x…`，≤ 4 MiB，MD5 帧） |
 
 细节与演进记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+## `mem` 与 dmnt:cht 共存
+
+`mem` 严格只读（产物中不链接 `svcWriteDebugProcessMemory`）。Horizon 每进程只允许
+一个调试器：若 Atmosphère 的金手指引擎（`dmnt:cht`）或其他调试器已占用游戏，
+`mem attach` 返回 `mem: error debugger busy rc=<N>`，而不会强关 `dmnt` 会话。需要
+释放调试位时，可用自制 overlay 调 `dmnt:cht` `ForceCloseCheatProcess`，或在
+`sdmc:/atmosphere/config/system_settings.ini` 关闭自动附加金手指：
+
+```ini
+[atmosphere]
+dmnt_cheats_enabled_by_default = u8!0x0
+```
 
 ## 安全
 

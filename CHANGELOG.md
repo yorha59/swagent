@@ -2,6 +2,49 @@
 
 Historical notes moved from the old README. Newest first where dated.
 
+### Read-only process memory inspection (1.36)
+
+`version` reports `swagent-1.36-rs sys` (or `nro`). Adds the read-only `mem`
+command family for inspecting the currently running foreground application
+process over TCP 6000:
+
+- `mem` — one-line status (`mem: detached` or `mem: attached pid=... title=... main=0x... heap=0x...`).
+- `mem attach` — idempotently attaches to the current foreground application via
+  command-scoped `pm:dmnt` + `svcDebugActiveProcess` + command-scoped `ldr:dmnt`
+  + `svcGetInfo`. Automatically detaches and re-attaches when the foreground
+  game PID changes. Refuses self-attach.
+- `mem detach` — idempotently closes the held debug handle.
+- `mem map` — emits `main`/`heap`/`alias`/`aslr` base anchors followed by up to
+  256 readable mapped regions (`mem: region ...`) and `mem: end` (emitting
+  `mem: truncated limit=256` if more exist).
+- `mem read <spec> <len>` — reads `1..=4194304` bytes from `main+0xHEX`,
+  `heap+0xHEX`, or `abs:0xHEX` (decimal or `0x` hex length). Pre-validates the
+  entire range via `svcQueryDebugProcessMemory` (strict all-or-nothing; no
+  partial reads) and replies using binary framing: `mem: begin <len>\r\n`,
+  exact raw bytes, `mem: md5 <hex>\r\n`, `mem: end\r\n`.
+
+No memory-write or poke commands are implemented (`svcWriteDebugProcessMemory`
+is verified absent from the linked binary). All `mem` commands execute on the
+serialized worker lane without increasing the 16 MiB static heap. Target exit
+or stopping exceptions are detected via `svcGetDebugEvent` both on demand and
+every ~500 ms via the existing non-blocking watchdog tick, releasing the kernel
+debug handle automatically; `quit <title-id>`, `kill <pid>`, `reboot`, and
+`update` also detach before terminating or rebooting. Bare `quit` and TCP EOF
+do not detach so one-shot `nc` pipelines work across commands.
+
+**Atmosphère cheat engine (`dmnt:cht`) coexistence:** Horizon OS permits only
+one active debugger per process. If Atmosphère's cheat engine (`dmnt`) or
+another debugger already holds the game, `mem attach` reports
+`mem: error debugger busy rc=<N>` and does **not** forcibly close `dmnt`'s
+session. To free the debug slot manually, either detach via a homebrew overlay
+that invokes `dmnt:cht` `ForceCloseCheatProcess`, or disable automatic cheat
+attachment in `sdmc:/atmosphere/config/system_settings.ini`:
+
+```ini
+[atmosphere]
+dmnt_cheats_enabled_by_default = u8!0x0
+```
+
 ### Download integrity (swagent-1.13-rs)
 
 `install URL sd md5=HEX` (also `nand`) verifies the entire completed temporary

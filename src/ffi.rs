@@ -31,6 +31,31 @@ pub struct SleepSettings {
     pub handheld: i32,
     pub console: i32,
 }
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MemRegion {
+    pub addr: u64,
+    pub size: u64,
+    pub kind: u32,
+    pub attr: u32,
+    pub perm: u32,
+    pub pad: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MemInfo {
+    pub pid: u64,
+    pub title_id: u64,
+    pub main_base: u64,
+    pub main_size: u64,
+    pub heap_base: u64,
+    pub heap_size: u64,
+    pub alias_base: u64,
+    pub alias_size: u64,
+    pub aslr_base: u64,
+    pub aslr_size: u64,
+    pub gen: u64,
+}
 extern "C" {
     pub fn sa_capture_jpeg(buf: *mut u8, capacity: usize, size: *mut u64, stage: *mut u32) -> u32;
     pub fn sa_dump_mkdir(path: *const c_char) -> u32;
@@ -160,4 +185,15 @@ extern "C" {
     pub fn pminfoExit();
     pub fn pminfoGetProgramId(program_id: *mut u64, pid: u64) -> u32;
     pub fn sa_terminate(pid: u64) -> u32;
+    pub fn sa_mem_app_pid(pid: *mut u64, title: *mut u64, stage: *mut u32) -> u32;
+    pub fn sa_mem_attach(pid: u64, info: *mut MemInfo, stage: *mut u32) -> u32;
+    pub fn sa_mem_detach();
+    pub fn sa_mem_poll(
+        try_only: u32,
+        attached: *mut u32,
+        exited: *mut u32,
+        exited_gen: *mut u64,
+    ) -> u32;
+    pub fn sa_mem_query(addr: u64, out: *mut MemRegion) -> u32;
+    pub fn sa_mem_read(addr: u64, buf: *mut u8, len: usize) -> u32;
 }

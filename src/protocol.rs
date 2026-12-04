@@ -135,6 +135,14 @@ pub fn reply(id: u64, line: &[u8]) -> Result {
     let sock=core::mem::ManuallyDrop::new(Socket::new(lane.fd));
     sock.send(line)?; sock.send(b"\r\n")
 }
+// One output lane held across a whole binary frame (begin/payload/md5/end).
+// Callers write every byte through the provided sender; no text error may
+// follow a partial frame, so mid-frame failures close the client instead.
+pub(crate) fn stream(id: u64, f: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result) -> Result) -> Result {
+    let lane=SessionIo::acquire(id)?;
+    let sock=core::mem::ManuallyDrop::new(Socket::new(lane.fd));
+    f(&mut |b| sock.send(b))
+}
 
 fn error(id: u64, prefix: &str, e: Error) {
     let mut s = Text::<256>::new();
@@ -232,6 +240,7 @@ fn quit_title(title: u64) -> Result<Option<u64>> {
         if pid == own_pid {
             return Err(Error("refusing self", 0));
         }
+        crate::mem::detach_if_pid(pid);
         rc(unsafe { ffi::sa_terminate(pid) }, "terminate process")?;
         return Ok(Some(pid));
     }
@@ -294,9 +303,12 @@ static JOB_STATE: Lock<JobState> = Lock::new(JobState {
     command: "command",
 });
 pub extern "C" fn watchdog(_: *mut core::ffi::c_void) {
+    let mut ticks: u32 = 0;
     while !crate::stopping() {
         crate::log::span_tick();
         check_budget();
+        ticks = ticks.wrapping_add(1);
+        if ticks % 25 == 0 { crate::mem::watchdog_tick(); }
         sleep(20);
     }
 }
@@ -329,7 +341,7 @@ fn execute(job: Job) {
             // Nonzero marks an active job; budget owns the progress deadline.
             deadline: 1,
             timed_out: false,
-            command: match job.line.str().split_ascii_whitespace().next() { Some("install")=>"install", Some("dump")=>"dump", _=>"command" },
+            command: match job.line.str().split_ascii_whitespace().next() { Some("install")=>"install", Some("dump")=>"dump", Some("mem")=>"mem", _=>"command" },
         };
     });
     execute_inner(job);
@@ -535,6 +547,7 @@ fn execute_inner(job: Job) {
                 if pid == own_pid {
                     reply(id, b"kill: refusing self")?;
                 } else {
+                    crate::mem::detach_if_pid(pid);
                     rc(unsafe { ffi::sa_terminate(pid) }, "terminate process")?;
                     let mut s = Text::<64>::new();
                     let _ = write!(s, "kill: ok {}", pid);
@@ -619,6 +632,15 @@ fn execute_inner(job: Job) {
                 reply(id, s.bytes())?;
             }
             "installed" => crate::installed::run(job.line.str(), &mut |line| reply(id,line))?,
+            "mem" => crate::mem::command(
+                id,
+                job.line
+                    .str()
+                    .trim_start()
+                    .strip_prefix("mem")
+                    .unwrap_or("")
+                    .trim(),
+            )?,
             _ => {
                 let mut message = Text::<544>::new();
                 let _ = write!(message, "error: unknown command: {}", cmd);
@@ -714,6 +736,7 @@ pub(crate) fn reboot(id: u64, delay_ms: u64) -> Result {
     let _ = reply(id, b"reboot: ok");
     disconnect(id);
     sleep(delay_ms);
+    crate::mem::detach_quiet();
     let result = unsafe { ffi::sa_reboot() };
     let mut line = Text::<128>::new();
     let _ = write!(line, "reboot: bpc returned rc={result}");
@@ -723,6 +746,7 @@ pub(crate) fn reboot(id: u64, delay_ms: u64) -> Result {
 
 fn update(id: u64, url: &str) -> Result {
     apply_update(url)?;
+    crate::mem::detach_quiet();
     RETIRING.store(true, Release);
     // Listener owner observes RETIRING and releases its own descriptor.
     let _ = reply(id, b"update: ok");
@@ -746,7 +770,7 @@ fn update(id: u64, url: &str) -> Result {
         sleep(1000);
     }
 }
-fn disconnect(id: u64) {
+pub(crate) fn disconnect(id: u64) {
     loop {
         let fd=session(id).with(|s| {
             if s.id!=id || s.fd<0 {return Some(-1);}

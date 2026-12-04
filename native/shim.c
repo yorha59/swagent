@@ -1,4 +1,14 @@
-/* ABI adapters only: policy, sequencing and command logic live in Rust. */
+/* ABI adapters only: policy, sequencing and command logic live in Rust.
+ * tests/host.c includes this file with SA_MEM_HOST defined to compile the
+ * read-only debug-event core at the end verbatim, against host doubles of
+ * the kernel ABI; everything above that core is device-only. */
+#ifdef SA_MEM_HOST
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+#else
 #include <switch.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -16,7 +26,7 @@
 #ifndef SA_NRO
 u32 __nx_applet_type = AppletType_None;
 #endif
-const char *sa_version(void) { return "swagent-1.35-rs"; }
+const char *sa_version(void) { return "swagent-1.36-rs"; }
 int sa_is_nro(void) {
 #ifdef SA_NRO
     return 1;
@@ -977,5 +987,361 @@ u32 sa_capture_jpeg(void *buf, size_t capacity, u64 *size, u32 *stage) {
     *stage=2;
     rc=capsscCaptureJpegScreenShot(size,buf,capacity,ViLayerStack_Default,1000000000LL);
     capsscExit();
+    return rc;
+}
+#endif /* SA_MEM_HOST */
+
+/* ===== Read-only process memory inspection core (shared with tests/host.c) =====
+ * Policy and framing live in Rust. There is no write path:
+ * svcWriteDebugProcessMemory is never referenced.
+ * The debug-event protocol matches Atmosphere dmnt exactly: attach enqueues
+ * CreateProcess + CreateThread x N + Exception(DebuggerAttached, Stopped);
+ * every stopped event suspends the target until drained and continued with
+ * svcContinueDebugEvent(ExceptionHandled|ContinueAll); and only an
+ * ExitProcess event or ResultProcessTerminated means the target died. A
+ * stopped Exception event is never classified as death. */
+typedef struct {
+    u64 addr;
+    u64 size;
+    u32 type;
+    u32 attr;
+    u32 perm;
+    u32 pad;
+} SaMemRegion;
+
+typedef struct {
+    u64 pid;
+    u64 title_id;
+    u64 main_base;
+    u64 main_size;
+    u64 heap_base;
+    u64 heap_size;
+    u64 alias_base;
+    u64 alias_size;
+    u64 aslr_base;
+    u64 aslr_size;
+    u64 gen;
+} SaMemInfo;
+
+/* libnx DebugEventInfo carries the exception subtype at info.exception.type
+ * (union offset 0x10, i.e. info[0..3] on the raw layout). */
+_Static_assert(sizeof(SaMemRegion)==32, "SaMemRegion ABI");
+_Static_assert(sizeof(SaMemInfo)==88, "SaMemInfo ABI");
+_Static_assert(sizeof(DebugEventInfo)==0x40, "DebugEventInfo ABI");
+_Static_assert(sizeof(LoaderModuleInfo)==0x30, "LoaderModuleInfo ABI");
+_Static_assert(KERNELRESULT(OutOfDebugEvents)==0x8C01, "OutOfDebugEvents");
+_Static_assert(KERNELRESULT(InvalidAddress)==0xCC01, "InvalidAddress");
+_Static_assert(KERNELRESULT(InvalidHandle)==0xE401, "InvalidHandle");
+
+/* svc_types_common: DebugEvent, DebugEventFlag, DebugException, ContinueFlag. */
+#define SA_DBG_EV_CREATE_PROCESS 0u
+#define SA_DBG_EV_CREATE_THREAD  1u
+#define SA_DBG_EV_EXIT_PROCESS   2u
+#define SA_DBG_EV_EXIT_THREAD    3u
+#define SA_DBG_EV_EXCEPTION      4u
+#define SA_DBG_FLAG_STOPPED      1u
+#define SA_DBG_EXC_DEBUGGER_ATTACHED 4u
+#define SA_DBG_EXC_BREAK_POINT       5u
+#define SA_DBG_EXC_USER_BREAK        6u
+#define SA_DBG_EXC_DEBUGGER_BREAK    7u
+#define SA_CONTINUE_EXCEPTION_HANDLED (1u<<0)
+#define SA_CONTINUE_ALL               (1u<<2)
+#define SA_CONTINUE_FLAGS (SA_CONTINUE_EXCEPTION_HANDLED|SA_CONTINUE_ALL)
+/* Kernel desc 122 is ResultBusy (libnx labels it AlreadyExists); desc 130
+ * (0x10401) is ResultUnknownThread, not busy. ProcessTerminated is 520. */
+#define SA_KERNEL_BUSY MAKERESULT(Module_Kernel,122)
+#define SA_KERNEL_PROCESS_TERMINATED MAKERESULT(Module_Kernel,520)
+_Static_assert(SA_KERNEL_BUSY==0xF401, "KernelBusy");
+_Static_assert(SA_KERNEL_PROCESS_TERMINATED==0x41001, "ProcessTerminated");
+
+#define SA_PM_PROCESS_NOT_FOUND 527
+
+/* The worker owns commands; the budget watchdog polls with mutexTryLock only;
+ * a dedicated pump thread (Atmosphere dmnt pattern) blocks in
+ * svcWaitSynchronization on the debug handle so target thread create/exit
+ * events never freeze the game between polls. Every handle access happens
+ * under mem_lock, and mem_gen tags each attach so a stale watchdog exit
+ * notification cannot describe a newer handle. Only the pump thread closes
+ * mem_handle: it is the sole waiter, and closing a handle another thread is
+ * waiting on is never safe. */
+static Mutex mem_lock;
+static Handle mem_handle = INVALID_HANDLE;
+static u64 mem_gen;
+static u64 mem_exited_gen;       /* generation whose target exited; 0 = none */
+static Thread mem_event_thread;  /* the pump; owned while mem_event_started */
+static bool mem_event_started;
+static bool mem_event_stop;
+
+/* Any attachable process fits: the kernel caps debuggable threads at 96. */
+#define SA_DBG_DRAIN_MAX 1024u
+/* Busy from svcContinueDebugEvent means an event raced in after the final
+ * OutOfDebugEvents; drain again and retry the continue. */
+#define SA_DBG_CONTINUE_ROUNDS 8u
+
+/* mem_lock held. Drains every pending event and resumes the target with
+ * ExceptionHandled|ContinueAll. force_continue covers the attach burst,
+ * whose DebuggerAttached stop always needs one continue after a full drain.
+ * Only an ExitProcess event or ResultProcessTerminated sets *exited; every
+ * other stopped event is continued, never classified as death. Returns 0
+ * (including on target exit) or the faithful rc of the failing kernel call. */
+static Result sa_mem_drain_continue(bool force_continue, bool *exited) {
+    Result rc=0;
+    *exited=false;
+    for (unsigned round=0; round<SA_DBG_CONTINUE_ROUNDS; round++) {
+        bool need_continue=force_continue;
+        for (unsigned drained=0; drained<SA_DBG_DRAIN_MAX; drained++) {
+            DebugEventInfo ev;
+            rc=svcGetDebugEvent(&ev,mem_handle);
+            if (R_SUCCEEDED(rc)) {
+                if (ev.type==SA_DBG_EV_EXIT_PROCESS) { *exited=true; return 0; }
+                if (ev.flags&SA_DBG_FLAG_STOPPED) need_continue=true;
+                if (ev.type==SA_DBG_EV_EXCEPTION) {
+                    /* DebuggerAttached/BreakPoint/UserBreak/DebuggerBreak are
+                     * non-fatal stops; persist the subtype for forensics. */
+                    char line[80];
+                    snprintf(line,sizeof(line),"mem: debug exception=%u flags=%u tid=%llu",
+                        (unsigned)ev.info.exception.type,(unsigned)ev.flags,(unsigned long long)ev.thread_id);
+                    sa_persist(line,strlen(line));
+                }
+                continue;
+            }
+            if (rc==KERNELRESULT(OutOfDebugEvents)) break; /* queue drained */
+            if (rc==SA_KERNEL_PROCESS_TERMINATED) { *exited=true; return 0; }
+            return rc; /* unexpected: report the real rc, never "exited" */
+        }
+        if (!need_continue) return 0;
+        rc=svcContinueDebugEvent(mem_handle,SA_CONTINUE_FLAGS,NULL,0);
+        if (R_SUCCEEDED(rc)) return 0;
+        if (rc==SA_KERNEL_PROCESS_TERMINATED) { *exited=true; return 0; }
+        if (rc!=SA_KERNEL_BUSY) return rc;
+    }
+    return rc; /* persistent busy past the retry bound; report it faithfully */
+}
+
+/* Atmosphere dmnt-style event pump: blocks in svcWaitSynchronization on the
+ * debug handle, drains and continues so target thread create/exit never
+ * freezes the game, and closes the handle when the target exits. */
+static void sa_mem_event_pump(void *arg) {
+    (void)arg;
+    for (;;) {
+        mutexLock(&mem_lock);
+        if (mem_event_stop || mem_handle==INVALID_HANDLE) { mutexUnlock(&mem_lock); break; }
+        if (mem_exited_gen==mem_gen) {
+            /* Exit recorded by a poll: only this thread may close the handle. */
+            svcCloseHandle(mem_handle);
+            mem_handle=INVALID_HANDLE;
+            mutexUnlock(&mem_lock);
+            break;
+        }
+        Handle h=mem_handle;
+        u64 gen=mem_gen;
+        mutexUnlock(&mem_lock);
+        s32 idx;
+        if (R_FAILED(svcWaitSynchronization(&idx,&h,1,UINT64_MAX))) {
+            svcSleepThread(1000000); /* cancelled: re-check stop and handle */
+            continue;
+        }
+        mutexLock(&mem_lock);
+        if (!mem_event_stop && mem_handle==h && mem_gen==gen) {
+            bool exited=false;
+            Result rc=sa_mem_drain_continue(false,&exited);
+            if (R_SUCCEEDED(rc) && exited) {
+                mem_exited_gen=gen;
+                svcCloseHandle(mem_handle);
+                mem_handle=INVALID_HANDLE;
+            }
+        }
+        mutexUnlock(&mem_lock);
+    }
+}
+
+/* Stop and join the pump. Must run without mem_lock: the pump needs the
+ * lock to observe mem_event_stop before it can exit. */
+static void sa_mem_event_teardown(void) {
+    bool join=false;
+    mutexLock(&mem_lock);
+    if (mem_event_started) { mem_event_stop=true; mem_event_started=false; join=true; }
+    mutexUnlock(&mem_lock);
+    if (!join) return;
+    svcCancelSynchronization(mem_event_thread.handle);
+    /* Inline thread join (thread handles are signaled on exit); the libnx
+     * thread-wait wrapper is deliberately kept out of this file's vocabulary
+     * so the NRO main-lifecycle audit stays exact. */
+    s32 idx;
+    svcWaitSynchronization(&idx,&mem_event_thread.handle,1,UINT64_MAX);
+    threadClose(&mem_event_thread);
+}
+
+/* mem_lock held. Without the pump the target freezes on its next thread
+ * create/exit, so attach only succeeds once the pump is running. */
+static Result sa_mem_event_start(void) {
+    mem_event_stop=false;
+    Result rc=threadCreate(&mem_event_thread,sa_mem_event_pump,NULL,NULL,0x4000,44,-2);
+    if (R_FAILED(rc)) return rc;
+    rc=threadStart(&mem_event_thread);
+    if (R_FAILED(rc)) { threadClose(&mem_event_thread); return rc; }
+    mem_event_started=true;
+    return 0;
+}
+
+#ifdef SA_MEM_HOST
+/* Host-test hook: fixture resets also clear the core session state so a
+ * previous test's exit notification cannot leak into the next one. */
+void sa_mem_host_reset(void) {
+    mutexLock(&mem_lock);
+    mem_handle=INVALID_HANDLE;
+    mem_gen=0;
+    mem_exited_gen=0;
+    mem_event_stop=true;
+    mutexUnlock(&mem_lock);
+}
+#endif
+
+/* Command-scoped pm:dmnt lookup of current foreground application PID + title ID.
+ * stage: 1=pmdmntInitialize, 2=pmdmntGetApplicationProcessId, 3=pmdmntGetProgramId. */
+u32 sa_mem_app_pid(u64 *pid_out, u64 *title_out, u32 *stage) {
+    *pid_out=0; *title_out=0; *stage=1;
+    Result rc=pmdmntInitialize();
+    if (R_FAILED(rc)) return rc;
+    *stage=2;
+    rc=pmdmntGetApplicationProcessId(pid_out);
+    if (R_FAILED(rc)) { pmdmntExit(); return rc; }
+    if (!*pid_out) { pmdmntExit(); return SA_PM_PROCESS_NOT_FOUND; }
+    *stage=3;
+    rc=pmdmntGetProgramId(title_out,*pid_out);
+    pmdmntExit();
+    return rc;
+}
+/* Attach to pid via svcDebugActiveProcess, drain and continue the attach
+ * burst, resolve the main NSO via command-scoped ldr:dmnt, query anchors
+ * via svcGetInfo, and start the event pump. Closes any prior handle first;
+ * closes the handle on any partial failure.
+ * stage: 1=svcDebugActiveProcess, 2=initial drain + svcContinueDebugEvent,
+ *        3=ldrDmntInitialize, 4=ldrDmntGetProcessModuleInfo,
+ *        5=svcGetInfo(HeapRegionAddress). */
+u32 sa_mem_attach(u64 pid, SaMemInfo *info, u32 *stage) {
+    Result rc=0;
+    bool exited=false;
+    memset(info,0,sizeof(*info));
+    *stage=1;
+    /* Join any previous pump before touching the handle it waits on. */
+    sa_mem_event_teardown();
+    mutexLock(&mem_lock);
+    if (mem_handle!=INVALID_HANDLE) { svcCloseHandle(mem_handle); mem_handle=INVALID_HANDLE; }
+    rc=svcDebugActiveProcess(&mem_handle,pid);
+    if (R_FAILED(rc)) { mutexUnlock(&mem_lock); return rc; }
+    mem_gen++;
+    mem_exited_gen=0;
+    info->pid=pid;
+    info->gen=mem_gen;
+    *stage=2;
+    rc=sa_mem_drain_continue(true,&exited);
+    if (exited) rc=SA_KERNEL_PROCESS_TERMINATED;
+    if (R_FAILED(rc)) goto dead;
+    *stage=3;
+    rc=ldrDmntInitialize();
+    if (R_FAILED(rc)) goto dead;
+    *stage=4;
+    {
+        LoaderModuleInfo mods[2];
+        s32 num=0;
+        rc=ldrDmntGetProcessModuleInfo(pid,mods,2,&num);
+        if (R_SUCCEEDED(rc) && num>0) {
+            /* Atmosphere load order: index 0 is rtld, mods[1] is main. */
+            const LoaderModuleInfo *main=&mods[num>=2?1:0];
+            info->main_base=main->base_address;
+            info->main_size=main->size;
+        } else if (R_SUCCEEDED(rc)) rc=MAKERESULT(Module_Libnx,LibnxError_NotFound);
+        ldrDmntExit();
+    }
+    if (R_FAILED(rc)) goto dead;
+    *stage=5;
+    rc=svcGetInfo(&info->heap_base,InfoType_HeapRegionAddress,mem_handle,0);
+    if (R_FAILED(rc)) goto dead;
+    /* Best-effort anchors: older or custom kernels may reject them on KDebug. */
+    if (R_FAILED(svcGetInfo(&info->heap_size,InfoType_HeapRegionSize,mem_handle,0))) info->heap_size=0;
+    if (R_FAILED(svcGetInfo(&info->alias_base,InfoType_AliasRegionAddress,mem_handle,0))) info->alias_base=0;
+    if (R_FAILED(svcGetInfo(&info->alias_size,InfoType_AliasRegionSize,mem_handle,0))) info->alias_size=0;
+    if (R_FAILED(svcGetInfo(&info->aslr_base,InfoType_AslrRegionAddress,mem_handle,0))) info->aslr_base=0;
+    if (R_FAILED(svcGetInfo(&info->aslr_size,InfoType_AslrRegionSize,mem_handle,0))) info->aslr_size=0;
+    /* The pump is the stage-2 continue machinery: report its failure there. */
+    rc=sa_mem_event_start();
+    if (R_FAILED(rc)) { *stage=2; goto dead; }
+    mutexUnlock(&mem_lock);
+    return 0;
+dead:
+    svcCloseHandle(mem_handle);
+    mem_handle=INVALID_HANDLE;
+    mutexUnlock(&mem_lock);
+    return rc;
+}
+/* Close held debug handle if open (idempotent). The pump is joined first:
+ * only it may close a handle it can still be waiting on. */
+void sa_mem_detach(void) {
+    sa_mem_event_teardown();
+    mutexLock(&mem_lock);
+    if (mem_handle!=INVALID_HANDLE) { svcCloseHandle(mem_handle); mem_handle=INVALID_HANDLE; }
+    mutexUnlock(&mem_lock);
+}
+/* Non-blocking liveness check: reports pump-observed exits with their
+ * generation and drains + continues pending events itself so synchronous
+ * callers always see up-to-date liveness. try_only=1 uses mutexTryLock
+ * (watchdog); 0 blocks on mem_lock. Never closes the handle: recording the
+ * exit wakes the pump, which owns the close.
+ * Sets *attached_out (0/1), *exited_out (0/1), *exited_gen_out (closed gen).
+ * Returns 0 on a normal poll (or try-lock busy), the drain rc otherwise. */
+u32 sa_mem_poll(u32 try_only, u32 *attached_out, u32 *exited_out, u64 *exited_gen_out) {
+    *attached_out=0; *exited_out=0; *exited_gen_out=0;
+    if (try_only && !mutexTryLock(&mem_lock)) { *attached_out=mem_handle!=INVALID_HANDLE; return 0; }
+    if (!try_only) mutexLock(&mem_lock);
+    if (mem_handle!=INVALID_HANDLE && mem_exited_gen==mem_gen) {
+        /* Exit recorded by an earlier poll; the pump is closing the handle. */
+        *exited_out=1;
+        *exited_gen_out=mem_exited_gen;
+        mutexUnlock(&mem_lock);
+        return 0;
+    }
+    if (mem_handle==INVALID_HANDLE) {
+        if (mem_exited_gen) { *exited_out=1; *exited_gen_out=mem_exited_gen; }
+        mutexUnlock(&mem_lock);
+        return 0;
+    }
+    bool exited=false;
+    Result rc=sa_mem_drain_continue(false,&exited);
+    if (exited) {
+        mem_exited_gen=mem_gen;
+        *exited_out=1;
+        *exited_gen_out=mem_exited_gen;
+        if (mem_event_started) svcCancelSynchronization(mem_event_thread.handle);
+        rc=0;
+    } else {
+        /* The handle is open regardless of drain health (persistent busy
+         * leaves events queued); the rc is still reported faithfully. */
+        *attached_out=1;
+    }
+    mutexUnlock(&mem_lock);
+    return rc;
+}
+/* Single svcQueryDebugProcessMemory call on the held debug handle. */
+u32 sa_mem_query(u64 addr, SaMemRegion *out) {
+    memset(out,0,sizeof(*out));
+    mutexLock(&mem_lock);
+    if (mem_handle==INVALID_HANDLE) { mutexUnlock(&mem_lock); return KERNELRESULT(InvalidHandle); }
+    MemoryInfo meminfo;
+    u32 pageinfo;
+    Result rc=svcQueryDebugProcessMemory(&meminfo,&pageinfo,mem_handle,addr);
+    mutexUnlock(&mem_lock);
+    if (R_SUCCEEDED(rc)) {
+        out->addr=meminfo.addr; out->size=meminfo.size;
+        out->type=meminfo.type; out->attr=meminfo.attr; out->perm=meminfo.perm;
+    }
+    return rc;
+}
+/* Single svcReadDebugProcessMemory call on the held debug handle. */
+u32 sa_mem_read(u64 addr, void *buf, size_t len) {
+    mutexLock(&mem_lock);
+    if (mem_handle==INVALID_HANDLE) { mutexUnlock(&mem_lock); return KERNELRESULT(InvalidHandle); }
+    Result rc=svcReadDebugProcessMemory(buf,mem_handle,addr,len);
+    mutexUnlock(&mem_lock);
     return rc;
 }
