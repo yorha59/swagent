@@ -12,6 +12,11 @@ extern "C" {
     fn host_launch_result(rc: u32);
     fn host_process_reset(fail: u32);
     fn host_process_stat(n: u32) -> u32;
+    fn host_pad_reset();
+    fn host_pad_fail(open: u32, set: u32, mask: u64);
+    fn host_pad_count() -> i32;
+    fn host_pad_connected() -> i32;
+    fn host_pad_event(index: i32) -> u64;
     fn host_mem_reset();
     fn host_mem_set_app(pid: u64, title_id: u64, rc: u32, stage: u32);
     fn host_mem_set_attach_fault(rc: u32, stage: u32);
@@ -544,11 +549,15 @@ fn update_validates_image_and_restores_failed_launch() {
     std::fs::create_dir_all(root).unwrap();
     let dest = format!("{root}/exefs.nsp");
     let artifact = std::fs::read("build/swagent.nsp").unwrap();
+    unsafe { host_pad_reset(); }
+    let mut controller = controller::Controller::default();
     for launch in [0x5678, 0] {
         std::fs::write(&dest, b"previous image").unwrap();
         unsafe { host_launch_result(launch) };
         let (url, server) = server(artifact.clone(), false, false);
-        let result = protocol::apply_update(&url);
+        controller.command(42, "connect".split_ascii_whitespace(), || true).unwrap();
+        let result = protocol::apply_update(&url, &mut controller);
+        assert_eq!(unsafe { host_pad_connected() }, 0);
         server.join().unwrap();
         if launch != 0 {
             assert_eq!(result.unwrap_err(), Error("launch replacement", launch));
@@ -577,7 +586,7 @@ fn update_validates_image_and_restores_failed_launch() {
     }
     std::fs::write(&dest, b"untouched").unwrap();
     let (url, server) = server(wrong, false, false);
-    let result = protocol::apply_update(&url);
+    let result = protocol::apply_update(&url, &mut controller);
     server.join().unwrap();
     assert!(result.is_err());
     assert_eq!(std::fs::read(dest).unwrap(), b"untouched");
@@ -630,7 +639,7 @@ fn ping_version_status_and_busy_while_install_worker_is_blocked() {
     let mut line = String::new();
     for (command, expected) in [
         ("ping", "pong\r\n"),
-        ("version", "swagent-1.36-rs sys\r\n"),
+        ("version", "swagent-1.37-rs sys\r\n"),
         ("status", "status: downloading rx=0 total=0\r\n"),
     ] {
         protocol::test_receive(command);
@@ -1684,7 +1693,7 @@ fn nro_version_and_bare_quit() {
         protocol::test_receive("version");
         let mut line = String::new();
         client.read_line(&mut line).unwrap();
-        assert_eq!(line, format!("swagent-1.36-rs {}\r\n", if nro==1 { "nro" } else { "sys" }));
+        assert_eq!(line, format!("swagent-1.37-rs {}\r\n", if nro==1 { "nro" } else { "sys" }));
         protocol::test_receive("quit   ");
         line.clear();
         client.read_line(&mut line).unwrap();
@@ -1699,7 +1708,7 @@ fn nro_version_and_bare_quit() {
 
 #[test]
 fn boot_log_format_and_installed_confirmation() {
-    assert_eq!(log::boot_line(12345).str(),"boot uptime_ms=12345 version=swagent-1.36-rs");
+    assert_eq!(log::boot_line(12345).str(),"boot uptime_ms=12345 version=swagent-1.37-rs");
     assert_eq!(installed::parse("installed").unwrap(),None);
     assert_eq!(installed::parse("installed del 430000000000000B del-430000000000000B-confirm").unwrap(),Some(0x430000000000000b));
     for line in ["installed del 430000000000000B", "installed del 430000000000000B confirm", "installed del 430000000000000B del-430000000000000b-confirm", "installed del xyz del-xyz-confirm", "installed extra", "installed del 430000000000000B del-430000000000000B-confirm extra"] {
@@ -2237,6 +2246,101 @@ fn stage_span_skips_dead_logger_and_watchdog_reports_stalled_stage() {
         if line.contains("title=0000000000000133") && line.contains("progress=") {progress+=1;}
     });
     assert_eq!(progress,1);
+}
+
+#[test]
+fn controller_chords_and_connection_lifecycle() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::{io::IntoRawFd, net::UnixStream},
+        time::Duration,
+    };
+    unsafe extern "C" {
+        fn host_listener_fixture(enabled: i32, client: i32, error: i32);
+        fn host_reboot_reset();
+        fn host_reboot_stat(n: i32) -> i32;
+    }
+    let _guard = SERIAL.lock().unwrap();
+    unsafe { host_pad_reset(); host_reboot_reset(); }
+    protocol::test_session(-1);
+    protocol::test_worker_start();
+    let worker = std::thread::spawn(|| protocol::worker(core::ptr::null_mut()));
+    let admit = |slot| {
+        let (server, client) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        unsafe { host_listener_fixture(1, server.into_raw_fd(), 0); }
+        assert!(protocol::test_listener_step(-1));
+        let lane = std::thread::spawn(move || protocol::test_client_once(slot));
+        (BufReader::new(client), lane)
+    };
+    let command = |client: &mut BufReader<UnixStream>, cmd: &str, expected: &str| {
+        write!(client.get_mut(), "{cmd}\r\n").unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end_matches("\r\n"), expected);
+    };
+    let events = || (0..unsafe { host_pad_count() })
+        .map(|i| unsafe { host_pad_event(i) }).collect::<Vec<_>>();
+
+    let (mut owner, owner_lane) = admit(0);
+    let (mut peer, peer_lane) = admit(1);
+    unsafe { host_pad_fail(123, 0, 0); }
+    command(&mut owner, "controller connect", "controller: error connect HDLS rc=123");
+    command(&mut owner, "ping", "pong");
+    command(&mut owner, "controller connect", "controller: connected");
+    command(&mut owner, "controller connect", "controller: connected");
+    command(&mut owner, "controller status", "controller: connected");
+    command(&mut peer, "controller status", "controller: busy");
+    for cmd in ["controller connect", "controller tap A", "controller disconnect"] {
+        command(&mut peer, cmd, "controller: error owned by another client rc=0");
+    }
+    for (chord, error) in [("HOME", "unknown button"), ("A++B", "unknown button"), ("A+A", "duplicate button")] {
+        command(&mut owner, &format!("controller tap {chord}"), &format!("controller: error {error} rc=0"));
+    }
+    for duration in ["0", "19", "251", "+20", "0x20", "18446744073709551616"] {
+        command(&mut owner, &format!("controller tap A {duration}"), "controller: error duration must be 20..250 ms rc=0");
+    }
+    command(&mut owner, "controller tap A 20 extra",
+        "controller: error usage: controller connect|status|tap BUTTON[+BUTTON...] [MS]|disconnect rc=0");
+    assert_eq!(events(), [0]);
+
+    command(&mut owner, "controller tap L+R 20", "controller: ok");
+    command(&mut owner, "controller tap L+DDOWN+RS", "controller: ok");
+    assert_eq!(events(), [0, 0xc0, 0, 0x8060, 0]);
+    unsafe { host_pad_fail(0, 42, 1); }
+    command(&mut owner, "controller tap A 20", "controller: error write pressed HDLS state rc=42");
+    assert_eq!(&events()[5..], [1, 0, 0]);
+    assert_eq!(unsafe { host_pad_connected() }, 0);
+    command(&mut owner, "controller connect", "controller: connected");
+    unsafe { host_pad_fail(0, 43, 0); }
+    command(&mut owner, "controller tap B 20", "controller: error write neutral HDLS state rc=43");
+    assert_eq!(&events()[8..], [0, 2, 0, 0]);
+    command(&mut owner, "controller connect", "controller: connected");
+    command(&mut owner, "controller disconnect", "controller: disconnected");
+    command(&mut owner, "controller connect", "controller: connected");
+    command(&mut owner, "quit", "quit: ok");
+    owner_lane.join().unwrap();
+    assert!(wait_for(1000, || unsafe { host_pad_connected() == 0 }));
+
+    // Reuse the socket lane with a fresh connection ID. No owner or mask is inherited.
+    let (mut replacement, replacement_lane) = admit(0);
+    command(&mut replacement, "controller tap A", "controller: error connect first rc=0");
+    command(&mut replacement, "controller connect", "controller: connected");
+    let count = unsafe { host_pad_count() };
+    replacement.get_mut().write_all(b"controller tap DLEFT 250\r\n").unwrap();
+    assert!(wait_for(1000, || unsafe { host_pad_count() > count }));
+    drop(replacement);
+    replacement_lane.join().unwrap();
+    assert!(wait_for(1000, || unsafe { host_pad_connected() == 0 }));
+    assert_eq!(&events()[count as usize..], [0x1000, 0, 0]);
+
+    command(&mut peer, "controller connect", "controller: connected");
+    command(&mut peer, "reboot", "reboot: ok");
+    peer_lane.join().unwrap();
+    assert!(wait_for(2000, || unsafe { host_reboot_stat(0) == 1 }));
+    protocol::test_worker_stop();
+    worker.join().unwrap();
+    unsafe { host_listener_fixture(0, -1, 0); host_pad_reset(); }
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use crate::{
+    controller::Controller,
     ffi, http, install,
     io::{self, File, Socket},
     log,
@@ -169,6 +170,7 @@ fn active(id: u64) -> bool {
 static STOP_WORKER: AtomicBool = AtomicBool::new(false);
 pub extern "C" fn worker(_: *mut core::ffi::c_void) {
     log::add("worker: ready");
+    let mut controller = Controller::default();
     loop {
         if crate::stopping() { return; }
         if retiring() {
@@ -178,13 +180,14 @@ pub extern "C" fn worker(_: *mut core::ffi::c_void) {
         if crate::stopping() { return; }
         #[cfg(test)]
         if STOP_WORKER.load(Acquire) { return; }
+        controller.reap(active);
         let job = QUEUE.with(Queue::pop);
         if let Some(job) = job {
             let mut trace = Text::<768>::new();
             let _ = write!(trace, "pickup: id={} queue_ms={} cmd={}", job.id, now_ms().saturating_sub(job.queued_ms), job.line.str());
             log::add(trace.str());
             if active(job.id) {
-                execute(job)
+                execute(job, &mut controller)
             }
         }
     }
@@ -333,7 +336,7 @@ pub(crate) fn check_budget() {
         );
     }
 }
-fn execute(job: Job) {
+fn execute(job: Job, controller: &mut Controller) {
     JOB_STATE.with(|state| {
         crate::budget::begin();
         *state = JobState {
@@ -341,31 +344,41 @@ fn execute(job: Job) {
             // Nonzero marks an active job; budget owns the progress deadline.
             deadline: 1,
             timed_out: false,
-            command: match job.line.str().split_ascii_whitespace().next() { Some("install")=>"install", Some("dump")=>"dump", Some("mem")=>"mem", _=>"command" },
+            command: match job.line.str().split_ascii_whitespace().next() { Some("install")=>"install", Some("dump")=>"dump", Some("mem")=>"mem", Some("controller")=>"controller", _=>"command" },
         };
     });
-    execute_inner(job);
+    execute_inner(job, controller);
     JOB_STATE.with(|state| {
         state.deadline = 0;
         crate::budget::end();
     });
 }
-fn execute_inner(job: Job) {
+fn execute_inner(job: Job, controller: &mut Controller) {
     let id = job.id;
     let mut words = job.line.str().split_ascii_whitespace();
     let cmd = words.next().unwrap_or("");
     let result = (|| -> Result {
         match cmd {
+            "controller" => match controller.command(id, words, || active(id)) {
+                Ok(line) => {
+                    if let Err(e) = reply(id, line) {
+                        controller.reap(|owner| owner != id);
+                        return Err(e);
+                    }
+                }
+                Err(e) if !JOB_STATE.with(|state| state.timed_out) => error(id, cmd, e),
+                Err(_) => {}
+            },
             "reboot" => {
                 if words.next().is_some() { return Err(Error("usage: reboot", 0)); }
-                reboot(id, 500)?;
+                reboot(id, 500, controller)?;
             }
             "update" => {
                 let url = words.next().ok_or(Error("usage: update URL", 0))?;
                 if words.next().is_some() {
                     return Err(Error("usage: update URL", 0));
                 }
-                update(id, url)?;
+                update(id, url, controller)?;
             }
             "wifi" => crate::wifi::command(
                 id,
@@ -663,7 +676,7 @@ fn execute_inner(job: Job) {
 const DEST: &str = "sdmc:/atmosphere/contents/430000000000000B/exefs.nsp";
 const TMP: &str = "sdmc:/atmosphere/contents/430000000000000B/exefs.nsp.tmp";
 const BACKUP: &str = "sdmc:/atmosphere/contents/430000000000000B/exefs.nsp.bak";
-pub(crate) fn apply_update(url: &str) -> Result<u64> {
+pub(crate) fn apply_update(url: &str, controller: &mut Controller) -> Result<u64> {
     let mut chunk = Buffer::new(64 * 1024)?;
     struct Clean;
     impl Drop for Clean {
@@ -721,6 +734,7 @@ pub(crate) fn apply_update(url: &str) -> Result<u64> {
         let _ = io::rename(BACKUP, DEST);
         return Err(e);
     }
+    controller.reset_quiet();
     let mut pid = 0;
     let launch = unsafe { ffi::sa_launch(&mut pid) };
     if launch != 0 {
@@ -730,8 +744,9 @@ pub(crate) fn apply_update(url: &str) -> Result<u64> {
     }
     Ok(pid)
 }
-pub(crate) fn reboot(id: u64, delay_ms: u64) -> Result {
+fn reboot(id: u64, delay_ms: u64, controller: &mut Controller) -> Result {
     rc(unsafe { ffi::sa_reboot_log() }, "persist reboot request")?;
+    controller.reset_quiet();
     // Receipt confirms acceptance; the actual bpc request happens after EOF.
     let _ = reply(id, b"reboot: ok");
     disconnect(id);
@@ -744,8 +759,8 @@ pub(crate) fn reboot(id: u64, delay_ms: u64) -> Result {
     Ok(())
 }
 
-fn update(id: u64, url: &str) -> Result {
-    apply_update(url)?;
+fn update(id: u64, url: &str, controller: &mut Controller) -> Result {
+    apply_update(url, controller)?;
     crate::mem::detach_quiet();
     RETIRING.store(true, Release);
     // Listener owner observes RETIRING and releases its own descriptor.
@@ -778,7 +793,13 @@ pub(crate) fn disconnect(id: u64) {
             let fd=s.fd; s.fd=-1; Some(fd)
         });
         match fd {
-            Some(fd) => {if fd>=0 {unsafe {ffi::shutdown(fd,2);ffi::close(fd);}} return;}
+            Some(fd) => {
+                if fd >= 0 {
+                    // The worker also consumes this wake with an empty queue.
+                    unsafe { ffi::sa_jobs_signal(); ffi::shutdown(fd, 2); ffi::close(fd); }
+                }
+                return;
+            }
             None => sleep(1),
         }
     }
@@ -1295,7 +1316,7 @@ pub fn test_receive(s: &str) {
 #[cfg(test)]
 pub fn test_run_one() {
     if let Some(job) = QUEUE.with(Queue::pop) {
-        execute(job)
+        execute(job, &mut Controller::default())
     }
 }
 

@@ -2,6 +2,16 @@
 
 Historical notes moved from the old README. Newest first where dated.
 
+### Virtual controller input (1.37)
+
+`version` reports `swagent-1.37-rs`. The Atmosphère sysmodule exposes a virtual
+Pro Controller through libnx HDLS on a single TCP connection. `controller connect`
+attaches, `controller tap BUTTON[+BUTTON...] [MS]` writes one chord and releases it,
+and `controller disconnect` detaches. `controller status` reports ownership.
+The command worker cleans up on connection loss, reboot, and before launching an
+update. See the [virtual controller protocol](README.md#virtual-controller) for
+button names, timing, and firmware requirements.
+
 ### Read-only process memory inspection (1.36)
 
 `version` reports `swagent-1.36-rs sys` (or `nro`). Adds the read-only `mem`

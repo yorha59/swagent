@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <errno.h>
@@ -26,7 +27,7 @@
 #ifndef SA_NRO
 u32 __nx_applet_type = AppletType_None;
 #endif
-const char *sa_version(void) { return "swagent-1.36-rs"; }
+const char *sa_version(void) { return "swagent-1.37-rs"; }
 int sa_is_nro(void) {
 #ifdef SA_NRO
     return 1;
@@ -363,7 +364,11 @@ int sa_accept(int fd) {
     if (client>=0 && fcntl(client,F_SETFL,O_NONBLOCK)<0) {
         int e=errno; close(client); errno=e; return -1;
     }
-    if (client>=0) sa_timeout(client,2);
+    if (client>=0) {
+        int one=1;
+        (void)setsockopt(client,IPPROTO_TCP,TCP_NODELAY,&one,sizeof(one));
+        sa_timeout(client,2);
+    }
     return track_socket(client);
 }
 int sa_connect(const char *host, const char *port) {
@@ -612,6 +617,93 @@ u32 sa_setting_read(u32 key, char *out, size_t capacity) {
         return rc;
     }
     return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+}
+
+/* HDLS is opened lazily. Only the Rust command worker calls these adapters. */
+#ifndef SA_NRO
+static _Alignas(0x1000) u8 pad_work[0x1000];
+static HiddbgHdlsSessionId pad_session;
+static HiddbgHdlsHandle pad_handle;
+static Result pad_cleanup_error;
+
+static Result pad_report(const char *step, Result rc) {
+    if (R_FAILED(rc)) {
+        char line[160];
+        snprintf(line,sizeof(line),"controller: HDLS %s rc=%u (0x%08x, module=%u, description=%u)",
+                 step,(unsigned)rc,(unsigned)rc,(unsigned)R_MODULE(rc),(unsigned)R_DESCRIPTION(rc));
+        sa_persist(line,strlen(line));
+    }
+    return rc;
+}
+
+_Static_assert(HidNpadButton_A == BITL(0) && HidNpadButton_B == BITL(1) &&
+               HidNpadButton_StickR == BITL(5) && HidNpadButton_L == BITL(6) &&
+               HidNpadButton_R == BITL(7) && HidNpadButton_Left == BITL(12) &&
+               HidNpadButton_Up == BITL(13) && HidNpadButton_Right == BITL(14) &&
+               HidNpadButton_Down == BITL(15), "controller wire mask must match libnx HID bits");
+#endif
+
+Result sa_pad_open(void) {
+#ifndef SA_NRO
+    /* Use the session ID API and the current HdlsState layout. */
+    if (hosversionAtLeast(13,0,0)) {
+        if (R_FAILED(pad_cleanup_error)) return pad_report("connect blocked by prior cleanup",pad_cleanup_error);
+        Result rc=pad_report("initialize hid:dbg",hiddbgInitialize());
+        if (R_FAILED(rc)) return rc;
+        rc=pad_report("attach work buffer (IPC 324)",hiddbgAttachHdlsWorkBuffer(&pad_session,pad_work,sizeof(pad_work)));
+        if (R_SUCCEEDED(rc)) {
+            const HiddbgHdlsDeviceInfo device={
+                .deviceType=HidDeviceType_FullKey3,
+                .npadInterfaceType=HidNpadInterfaceType_Bluetooth,
+            };
+            rc=pad_report("attach virtual device (IPC 330)",hiddbgAttachHdlsVirtualDevice(&pad_handle,&device));
+            if (R_SUCCEEDED(rc)) return 0;
+            pad_cleanup_error=pad_report("release work buffer (IPC 325)",hiddbgReleaseHdlsWorkBuffer(pad_session));
+        }
+        hiddbgExit();
+        return rc;
+    }
+#endif
+    return MAKERESULT(Module_Libnx,LibnxError_IncompatSysVer);
+}
+
+Result sa_pad_set(u64 buttons) {
+#ifndef SA_NRO
+    const HiddbgHdlsState state={.battery_level=4,.flags=BIT(0),.buttons=buttons};
+    return pad_report("set virtual device state (IPC 332)",hiddbgSetHdlsState(pad_handle,&state));
+#else
+    (void)buttons;
+    return MAKERESULT(Module_Libnx,LibnxError_IncompatSysVer);
+#endif
+}
+
+Result sa_pad_close(void) {
+#ifndef SA_NRO
+    Result neutral=sa_pad_set(0);
+    Result detach=pad_report("detach virtual device (IPC 331)",hiddbgDetachHdlsVirtualDevice(pad_handle));
+    const Result observed_hid_error=MAKERESULT(202,3602);
+    if (R_VALUE(detach)==observed_hid_error) {
+        // Query our handle while libnx still has the session work buffer.
+        // The result code by itself gives no assurance the device is gone.
+        bool attached=true;
+        Result query=pad_report("check virtual device (IPC 327)",
+                               hiddbgIsHdlsVirtualDeviceAttached(pad_session,pad_handle,&attached));
+        if (R_SUCCEEDED(query) && !attached) {
+            static const char message[]="controller: HDLS own virtual device already absent";
+            sa_persist(message,sizeof(message)-1);
+            detach=0;
+            if (R_VALUE(neutral)==observed_hid_error) neutral=0;
+        }
+    }
+    Result release=pad_report("release work buffer (IPC 325)",hiddbgReleaseHdlsWorkBuffer(pad_session));
+    hiddbgExit();
+    /* libnx discards its work-buffer state even when release fails. Avoid
+     * opening another device if the previous device/session may survive. */
+    pad_cleanup_error=R_FAILED(release) ? release : detach;
+    return R_FAILED(pad_cleanup_error) ? pad_cleanup_error : neutral;
+#else
+    return MAKERESULT(Module_Libnx,LibnxError_IncompatSysVer);
+#endif
 }
 
 /* Read-only power telemetry. Sessions live only for this worker command. */

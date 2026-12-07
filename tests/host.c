@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <assert.h>
 #include <stdatomic.h>
 #include <pthread.h>
 /* Audit every host shim and Rust close/shutdown, including direct calls. */
@@ -157,12 +158,13 @@ uint32_t sa_ns(uint32_t cmd,const void *in,uint32_t n,void *p,size_t size,uint32
 
 uint32_t sa_rename(const char *a,const char *b){char from[1024],to[1024];path(a,from);path(b,to);return rename(from,to)?errno:0;}
 static uint32_t launch_result, launch_calls;
+static atomic_int pad_opened;
 static uint64_t launched_title;
 uint64_t host_launched_title(void){return launched_title;}
 uint32_t host_launch_calls(void){return launch_calls;}
 void host_launch_result(uint32_t rc){launch_result=rc;launch_calls=0;launched_title=0;}
 uint32_t sa_request_launch(uint64_t title){launched_title=title;launch_calls++;return launch_result;}
-uint32_t sa_launch(uint64_t *pid){*pid=123;return launch_result;}
+uint32_t sa_launch(uint64_t *pid){assert(!atomic_load(&pad_opened));*pid=123;return launch_result;}
 static uint32_t process_failure, terminated, info_exits;
 void host_process_reset(uint32_t fail){process_failure=fail;terminated=info_exits=0;}
 uint32_t host_process_stat(uint32_t n){return n?info_exits:terminated;}
@@ -258,12 +260,55 @@ uint64_t sa_thread_id(void) { return (uint64_t)(uintptr_t)pthread_self(); }
 
 int sa_nonblocking(int fd) { int flags=fcntl(fd,F_GETFL); return flags>=0 && (flags&O_NONBLOCK); }
 
-const char *sa_version(void) { return "swagent-1.36-rs"; }
+const char *sa_version(void) { return "swagent-1.37-rs"; }
 static _Thread_local int host_nro, host_quit;
 void host_edition(int nro) { host_nro=nro; host_quit=0; }
 int host_did_quit(void) { return host_quit; }
 int sa_is_nro(void) { return host_nro; }
 void sa_quit(void) { host_quit=1; }
+
+static uint64_t pad_thread;
+static atomic_int pad_count;
+static atomic_uint_fast64_t pad_events[32];
+static atomic_uint pad_open_fail, pad_set_fail;
+static atomic_uint_fast64_t pad_fail_mask;
+
+void host_pad_reset(void) {
+    assert(!atomic_load(&pad_opened));
+    atomic_store(&pad_count,0);
+    atomic_store(&pad_open_fail,0);
+    atomic_store(&pad_set_fail,0);
+}
+void host_pad_fail(uint32_t open, uint32_t set, uint64_t mask) {
+    atomic_store(&pad_open_fail,open);
+    atomic_store(&pad_fail_mask,mask);
+    atomic_store(&pad_set_fail,set);
+}
+int host_pad_count(void) { return atomic_load(&pad_count); }
+int host_pad_connected(void) { return atomic_load(&pad_opened); }
+uint64_t host_pad_event(int index) { return atomic_load(&pad_events[index]); }
+uint32_t sa_pad_open(void) {
+    assert(!atomic_load(&pad_opened));
+    uint32_t rc=atomic_exchange(&pad_open_fail,0);
+    if (rc) return rc;
+    pad_thread=sa_thread_id();
+    atomic_store(&pad_opened,1);
+    return 0;
+}
+uint32_t sa_pad_set(uint64_t mask) {
+    assert(atomic_load(&pad_opened) && sa_thread_id()==pad_thread);
+    int index=atomic_load(&pad_count);
+    assert(index<32);
+    atomic_store(&pad_events[index],mask);
+    atomic_store(&pad_count,index+1);
+    if (mask==atomic_load(&pad_fail_mask)) return atomic_exchange(&pad_set_fail,0);
+    return 0;
+}
+uint32_t sa_pad_close(void) {
+    uint32_t rc=sa_pad_set(0);
+    atomic_store(&pad_opened,0);
+    return rc;
+}
 
 void sa_persist(const char *p,size_t n){(void)p;(void)n;}
 size_t sa_log_tail(uint8_t *p,size_t n){const char *s="previous boot evidence\n";size_t len=strlen(s);if(n<len)return 0;memcpy(p,s,len);return len;}
@@ -347,7 +392,7 @@ void host_reboot_reset(void){atomic_store(&reboot_calls,0);atomic_store(&reboot_
 void host_reboot_log_failure(int rc){atomic_store(&reboot_log_rc,rc);}
 int host_reboot_stat(int n){return atomic_load(n ? &reboot_logged : &reboot_calls);}
 uint32_t sa_reboot_log(void){atomic_store(&reboot_logged,1);return atomic_load(&reboot_log_rc);}
-uint32_t sa_reboot(void){mem_reboot_saw_handle=mem_handle_open;atomic_fetch_add(&reboot_calls,1);return 91;}
+uint32_t sa_reboot(void){assert(!atomic_load(&pad_opened));mem_reboot_saw_handle=mem_handle_open;atomic_fetch_add(&reboot_calls,1);return 91;}
 
 static _Thread_local uint32_t shot_rc, shot_stage;
 static _Thread_local uint64_t shot_size;

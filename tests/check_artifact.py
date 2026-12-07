@@ -27,7 +27,11 @@ nm = pathlib.Path(os.environ.get('DEVKITPRO', str(pathlib.Path.home()/'devkitpro
 symbols = subprocess.check_output([nm, root/'build/swagent.elf'], text=True)
 assert re.search(r' T agent_main$', symbols, re.M)
 assert not re.search(r' T (?:_exit|exit|abort)$', symbols, re.M)
-assert not re.search(r'\b(?:sa_(?:hid_init|buttons|touch|capture|jpeg\w*)|hiddbg\w*|tj\w*)$', symbols, re.M)
+assert not re.search(r'\b(?:sa_(?:hid_init|buttons|touch|capture|jpeg\w*)|tj\w*)$', symbols, re.M)
+for symbol in ('sa_pad_open', 'sa_pad_set', 'sa_pad_close', 'hiddbgInitialize', 'hiddbgExit',
+               'hiddbgAttachHdlsWorkBuffer', 'hiddbgReleaseHdlsWorkBuffer',
+               'hiddbgAttachHdlsVirtualDevice', 'hiddbgDetachHdlsVirtualDevice', 'hiddbgSetHdlsState'):
+    assert re.search(r' T ' + symbol + r'$', symbols, re.M), symbol
 for symbol in ('sa_capture_jpeg', 'capsscInitialize', 'capsscCaptureJpegScreenShot', 'capsscExit'):
     assert re.search(r' T ' + symbol + r'$', symbols, re.M), symbol
 for symbol in ('sa_mem_app_pid', 'sa_mem_attach', 'sa_mem_detach', 'sa_mem_poll', 'sa_mem_query', 'sa_mem_read',
@@ -37,7 +41,7 @@ for symbol in ('sa_mem_app_pid', 'sa_mem_attach', 'sa_mem_detach', 'sa_mem_poll'
     assert re.search(r' T ' + symbol + r'$', symbols, re.M), symbol
 # Read-only invariant: the debug write SVC must never be linked into the artifact.
 assert not re.search(r'svcWriteDebugProcessMemory', symbols), 'svcWriteDebugProcessMemory linked'
-assert b'swagent-1.36-rs' in elf
+assert b'swagent-1.37-rs' in elf
 assert (root/'build/swagent.nsp').read_bytes() == p
 assert (artifact.parent/'flags/boot2.flag').exists()
 print(f'NSP: PFS0 + NSO + NPDM title ID + AArch64 ELF verified; {len(p):,} bytes')
@@ -65,7 +69,7 @@ assert nro[mod:mod+4] == b'MOD0'
 _, bss_start, bss_end = struct.unpack_from('<III', nro, mod+4)
 assert nro_size <= mod+bss_end <= nro_size+struct.unpack_from('<I', nro, 0x38)[0]
 assert mod+bss_start <= mod+bss_end
-assert b'swagent-1.36-rs' in nro and b'listening %s:6000' in nro
+assert b'swagent-1.37-rs' in nro and b'listening %s:6000' in nro
 assert b'port 6000 busy - sysmodule already running' in nro
 assert b'press HOME to exit' in nro and b'SWAgent %s' in nro
 print(f'NRO: NRO0 + page segments + MOD0/BSS verified; {len(nro):,} bytes')
@@ -73,6 +77,7 @@ print(f'NRO: NRO0 + page segments + MOD0/BSS verified; {len(nro):,} bytes')
 # Verify hbmenu uses libnx crt0/default runtime rather than resident overrides.
 nro_elf = root/'build/swagent-nro.elf'
 nro_symbols = subprocess.check_output([nm, nro_elf], text=True)
+assert not re.search(r'\bhiddbg\w*$', nro_symbols, re.M)
 for symbol in ('__appInit', '__libnx_initheap', '__appExit'):
     assert re.search(r' W ' + symbol + r'$', nro_symbols, re.M), symbol
 assert re.search(r'^0+ T _start$', nro_symbols, re.M)

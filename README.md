@@ -11,7 +11,7 @@ Headless Atmosphere **sysmodule** that turns a Nintendo Switch into a small TCP 
 - **Title ID:** `430000000000000B`
 - **Ports:** `6000` (commands, CRLF) · `6001` (heartbeat `pong`)
 - **Stack:** Rust `no_std` staticlib + tiny C ABI shim, linked with stock libnx/devkitA64
-- **Current build string:** `swagent-1.36-rs`
+- **Current build string:** `swagent-1.37-rs`
 
 > **Disclaimer** — For consoles you own and content you are entitled to use. Ships with no keys, firmware, or proprietary Nintendo code. Not affiliated with Nintendo. Use at your own risk.
 
@@ -88,7 +88,7 @@ printf 'shot\r\n' | nc SWITCH_IP 6000
 | Command | Purpose |
 | --- | --- |
 | `ping` | `pong` |
-| `version` | `swagent-1.36-rs sys` or `... nro` |
+| `version` | `swagent-1.37-rs sys` or `... nro` |
 | `status` | short listener/health line |
 | `log [N]` | ring (+ file tail when available), then `log: end` |
 | `install URL [sd\|nand] [md5=HEX]` | Goldleaf-style NSP install via HTTP |
@@ -102,6 +102,7 @@ printf 'shot\r\n' | nc SWITCH_IP 6000
 | `mem` / `mem attach` / `mem detach` / `mem map` / `mem read SPEC LEN` | read-only memory inspection of the foreground game (`main+0x…`, `heap+0x…`, `abs:0x…`; ≤ 4 MiB, MD5-framed) |
 | `set …` / `sleep on\|off` / `wifi …` | readouts and a few console settings |
 | `reboot` | request full console power-cycle via bpc |
+| `controller connect` / `controller status` / `controller tap` / `controller disconnect` | connection-owned virtual Pro Controller |
 
 Malformed lines are discarded through the next CRLF; the stream recovers. Queue overflow returns exactly `error: busy`. Details and limits: [CHANGELOG.md](CHANGELOG.md), [RESEARCH.md](RESEARCH.md), [LAUNCH_RESEARCH.md](LAUNCH_RESEARCH.md).
 
@@ -124,6 +125,27 @@ debug slot, either use a homebrew overlay that invokes `dmnt:cht`
 [atmosphere]
 dmnt_cheats_enabled_by_default = u8!0x0
 ```
+
+## Virtual controller
+
+Use the Atmosphère sysmodule on firmware 13.0.0 or later with access to `hid:dbg` HDLS. The build uses the installed libnx HDLS API for Switch 23.0.1. Controller commands are unavailable in the hbmenu NRO. If HDLS initialization fails, the agent reports the result code and continues serving other commands.
+
+Keep one port 6000 connection open and wait for each reply before sending the next command. This shell pipeline sends CRLF for each line you type.
+
+```sh
+while IFS= read -r line; do printf '%s\r\n' "$line"; done | nc SWITCH_IP 6000
+```
+
+| Command | Result |
+| --- | --- |
+| `controller connect` | Attach a neutral virtual Pro Controller. Returns `controller: connected`. |
+| `controller status` | Returns `controller: connected` for the owner, `controller: busy` for another client, or `controller: disconnected`. |
+| `controller tap BUTTON[+BUTTON...] [MS]` | Write all named buttons in one state, then write neutral. `MS` is a decimal integer from 20 to 250, with a default of 100. Returns `controller: ok` after neutral. |
+| `controller disconnect` | Detach the controller and release HDLS. Returns `controller: disconnected`. |
+
+Button names are case-sensitive: `A`, `B`, `L`, `R`, `RS` (right stick click), `DUP`, `DDOWN`, `DLEFT`, `DRIGHT`. For controller selection, enter `controller tap L+R`. For navigation, enter `controller tap DUP`, `controller tap A`, or `controller tap B`. For Tesla, enter `controller tap L+DDOWN+RS`. Tap errors use `controller: error REASON rc=DECIMAL`.
+
+Only the owning connection can tap or disconnect. Bare `quit`, EOF, and the existing client idle timeout revoke ownership and wake the worker for cleanup. Reconnects start without a controller or replayed input. The worker also cleans up before a reboot or replacement launch. A running worker command can delay detachment. The hold timer is bounded, and release still depends on synchronous HID IPC returning. A failed detach or HDLS session release blocks further controller connections until the sysmodule restarts. Controller selection, navigation, and Tesla behavior on Switch 23.0.1 still need hardware verification.
 
 ## Design notes
 

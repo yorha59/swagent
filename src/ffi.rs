@@ -65,6 +65,9 @@ extern "C" {
     pub fn sa_jobs_init();
     pub fn sa_jobs_signal();
     pub fn sa_jobs_wait();
+    pub fn sa_pad_open() -> u32;
+    pub fn sa_pad_set(buttons: u64) -> u32;
+    pub fn sa_pad_close() -> u32;
     pub fn sa_log_alive() -> i32;
     pub fn sa_heartbeat_listen() -> i32;
     pub fn sa_heartbeat_accept(fd: i32) -> i32;

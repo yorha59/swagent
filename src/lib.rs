@@ -2,6 +2,7 @@
 mod installed;
 mod dump;
 mod budget;
+mod controller;
 mod ffi;
 mod files;
 mod http;
